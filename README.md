@@ -30,6 +30,7 @@ bash install.sh
 
 - 依赖：Linux x86_64 / aarch64，root 权限
 - 防火墙：脚本会尽力放行端口；云厂商安全组需自行放行 TCP 端口
+- 产物：节点链接保存在 `/usr/local/etc/xray/node-link.txt`（权限 600），二维码 PNG 在 `/usr/local/etc/xray/node-qr.png`
 - 客户端：Clash Verge / v2rayN / NekoBox 等，导入输出的 `vless://` 链接
 - 卸载：`systemctl disable --now xray && rm -rf /usr/local/{bin/xray,etc/xray,share/xray} /etc/systemd/system/xray.service`
 

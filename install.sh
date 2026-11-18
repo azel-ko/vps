@@ -148,6 +148,15 @@ SERVER_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null \
 
 LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
 
+# ---------- persist ----------
+LINK_FILE=/usr/local/etc/xray/node-link.txt
+printf '%s\n' "$LINK" > "$LINK_FILE"
+chmod 600 "$LINK_FILE"
+QR_FILE=/usr/local/etc/xray/node-qr.png
+if command -v qrencode >/dev/null 2>&1; then
+  qrencode -o "$QR_FILE" -s 8 "$LINK" 2>/dev/null && chmod 600 "$QR_FILE" || rm -f "$QR_FILE"
+fi
+
 echo
 echo "=============================================="
 echo " 节点链接:"
@@ -161,4 +170,6 @@ else
 fi
 echo "=============================================="
 log "完成。客户端导入上面的 vless:// 链接即可。"
+log "链接已保存: ${LINK_FILE}"
+[ -f "$QR_FILE" ] && log "二维码已保存: ${QR_FILE}"
 log "注意: 云厂商安全组/面板防火墙也要放行 TCP ${PORT}。"
