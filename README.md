@@ -16,6 +16,12 @@ curl -fsSL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh | bash
 bash install.sh
 ```
 
+忘记链接时找回：
+
+```bash
+cat /usr/local/etc/xray/node-link.txt
+```
+
 ## 可选环境变量
 
 | 变量 | 默认值 | 说明 |
