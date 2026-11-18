@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Xray VLESS + Reality 一键部署脚本
+# 用法: curl -fsSL <raw-url>/install.sh | bash
+set -euo pipefail
+
+PORT="${PORT:-443}"
+DEST="${DEST:-www.microsoft.com:443}"
+SNI="${SNI:-www.microsoft.com}"
+NAME="${NODE_NAME:-vps-reality}"
+XRAY_VERSION="${XRAY_VERSION:-}"
+
+log() { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
+err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
+
+[ "$(id -u)" -eq 0 ] || { err "请用 root 运行"; exit 1; }
+
+# ---------- port occupied check ----------
+if command -v ss >/dev/null 2>&1 && ss -tlnH "sport = :${PORT}" 2>/dev/null | grep -q .; then
+  if ! pgrep -x xray >/dev/null 2>&1; then
+    err "端口 ${PORT} 已被其他进程占用，请换 PORT 或先释放端口"; exit 1
+  fi
+fi
+
+# ---------- arch ----------
+case "$(uname -m)" in
+  x86_64)  XRAY_ARCH=64 ;;
+  aarch64) XRAY_ARCH=arm64-v8a ;;
+  armv7l)  XRAY_ARCH=armv7 ;;
+  *) err "不支持的架构: $(uname -m)"; exit 1 ;;
+esac
+
+# ---------- unzip ----------
+if ! command -v unzip >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq unzip >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y unzip >/dev/null
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y unzip >/dev/null
+  fi
+fi
+command -v unzip >/dev/null 2>&1 || { err "需要 unzip"; exit 1; }
+
+# ---------- download xray ----------
+if [ -z "$XRAY_VERSION" ]; then
+  XRAY_VERSION=$(curl -fsSL --max-time 20 https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -oP '"tag_name":\s*"v\K[^"]+')
+fi
+[ -n "$XRAY_VERSION" ] || { err "获取 Xray 版本失败，可用 XRAY_VERSION=vX.Y.Z 指定"; exit 1; }
+log "Xray 版本: v$XRAY_VERSION"
+
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+cd "$TMP"
+curl -fsSL --retry 3 -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-${XRAY_ARCH}.zip"
+unzip -q xray.zip
+
+install -m 755 xray /usr/local/bin/xray
+mkdir -p /usr/local/share/xray /usr/local/etc/xray
+for f in geoip.dat geosite.dat; do
+  [ -f "$f" ] && install -m 644 "$f" "/usr/local/share/xray/$f"
+done
+log "Xray 已安装"
+
+# ---------- keys ----------
+UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
+KEYS=$(/usr/local/bin/xray x25519)
+PRIVATE_KEY=$(echo "$KEYS" | grep -oP 'PrivateKey:\s*\K\S+')
+PUBLIC_KEY=$(echo "$KEYS" | grep -oP 'PublicKey:\s*\K\S+')
+[ -n "$PRIVATE_KEY" ] && [ -n "$PUBLIC_KEY" ] || { err "生成 Reality 密钥失败"; exit 1; }
+SHORT_ID=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+log "密钥已生成"
+
+# ---------- config ----------
+if [ -f /usr/local/etc/xray/config.json ]; then
+  cp /usr/local/etc/xray/config.json "/usr/local/etc/xray/config.json.bak.$(date +%Y%m%d%H%M%S)"
+fi
+cat > /usr/local/etc/xray/config.json <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": ${PORT},
+      "protocol": "vless",
+      "settings": {
+        "clients": [ { "id": "${UUID}", "flow": "xtls-rprx-vision" } ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "dest": "${DEST}",
+          "serverNames": ["${SNI}"],
+          "privateKey": "${PRIVATE_KEY}",
+          "shortIds": ["${SHORT_ID}"]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls"]
+      }
+    }
+  ],
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+}
+EOF
+log "配置已写入 /usr/local/etc/xray/config.json"
+
+# ---------- systemd ----------
+cat > /etc/systemd/system/xray.service <<'EOF'
+[Unit]
+Description=Xray Service
+After=network.target nss-lookup.target
+
+[Service]
+User=nobody
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
+Restart=on-failure
+RestartPreventExitStatus=23
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now xray
+sleep 1
+systemctl is-active --quiet xray || { err "xray 启动失败，查看: journalctl -u xray -n 50"; exit 1; }
+log "xray 服务已启动 (port ${PORT})"
+
+# ---------- firewall (best effort) ----------
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 || true
+elif command -v iptables >/dev/null 2>&1; then
+  iptables -C INPUT -p tcp --dport "${PORT}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "${PORT}" -j ACCEPT
+fi
+
+# ---------- public ip ----------
+SERVER_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null \
+  || curl -4 -fsS --max-time 10 https://api.ip.sb/ip 2>/dev/null \
+  || curl -4 -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null \
+  || hostname -I | awk '{print $1}')
+
+LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
+
+echo
+echo "=============================================="
+echo " 节点链接:"
+echo " ${LINK}"
+echo "=============================================="
+if command -v qrencode >/dev/null 2>&1; then
+  echo " 二维码:"
+  qrencode -t ansiutf8 "$LINK"
+else
+  echo " (未安装 qrencode，需要二维码可执行: apt install qrencode)"
+fi
+echo "=============================================="
+log "完成。客户端导入上面的 vless:// 链接即可。"
+log "注意: 云厂商安全组/面板防火墙也要放行 TCP ${PORT}。"

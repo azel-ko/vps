@@ -1,0 +1,5 @@
+# 本地测试产物
+*.log
+/tmp/
+node.txt
+config.json
