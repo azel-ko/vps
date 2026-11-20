@@ -14,6 +14,10 @@ err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { err "请用 root 运行"; exit 1; }
 
+[[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
+[[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; exit 1; }
+[[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
+
 # ---------- port occupied check ----------
 if command -v ss >/dev/null 2>&1 && ss -tlnH "sport = :${PORT}" 2>/dev/null | grep -q .; then
   if ! pgrep -x xray >/dev/null 2>&1; then
@@ -45,6 +49,7 @@ command -v unzip >/dev/null 2>&1 || { err "需要 unzip"; exit 1; }
 if [ -z "$XRAY_VERSION" ]; then
   XRAY_VERSION=$(curl -fsSL --max-time 20 https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -oP '"tag_name":\s*"v\K[^"]+')
 fi
+XRAY_VERSION="${XRAY_VERSION#v}"
 [ -n "$XRAY_VERSION" ] || { err "获取 Xray 版本失败，可用 XRAY_VERSION=vX.Y.Z 指定"; exit 1; }
 log "Xray 版本: v$XRAY_VERSION"
 
@@ -63,8 +68,8 @@ log "Xray 已安装"
 # ---------- keys ----------
 UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
 KEYS=$(/usr/local/bin/xray x25519)
-PRIVATE_KEY=$(echo "$KEYS" | grep -oP 'PrivateKey:\s*\K\S+')
-PUBLIC_KEY=$(echo "$KEYS" | grep -oP 'PublicKey:\s*\K\S+')
+PRIVATE_KEY=$(printf '%s\n' "$KEYS" | sed -nE 's/^Private(Key| key):[[:space:]]*([^[:space:]]+).*/\2/p')
+PUBLIC_KEY=$(printf '%s\n' "$KEYS" | sed -nE 's/^(PublicKey|Public key|Password|Password \(PublicKey\)):[[:space:]]*([^[:space:]]+).*/\2/p')
 [ -n "$PRIVATE_KEY" ] && [ -n "$PUBLIC_KEY" ] || { err "生成 Reality 密钥失败"; exit 1; }
 SHORT_ID=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 log "密钥已生成"
@@ -73,6 +78,10 @@ log "密钥已生成"
 if [ -f /usr/local/etc/xray/config.json ]; then
   cp /usr/local/etc/xray/config.json "/usr/local/etc/xray/config.json.bak.$(date +%Y%m%d%H%M%S)"
 fi
+XRAY_GROUP=$(id -gn nobody)
+chown root:"$XRAY_GROUP" /usr/local/etc/xray
+chmod 750 /usr/local/etc/xray
+install -o root -g "$XRAY_GROUP" -m 640 /dev/null /usr/local/etc/xray/config.json
 cat > /usr/local/etc/xray/config.json <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -89,6 +98,7 @@ cat > /usr/local/etc/xray/config.json <<EOF
         "network": "tcp",
         "security": "reality",
         "realitySettings": {
+          "minClientVer": "1.8.2",
           "dest": "${DEST}",
           "serverNames": ["${SNI}"],
           "privateKey": "${PRIVATE_KEY}",
@@ -104,6 +114,7 @@ cat > /usr/local/etc/xray/config.json <<EOF
   "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
 }
 EOF
+/usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
 log "配置已写入 /usr/local/etc/xray/config.json"
 
 # ---------- systemd ----------
@@ -126,7 +137,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now xray
+systemctl enable xray
+systemctl restart xray 2>/dev/null || systemctl start xray
 sleep 1
 systemctl is-active --quiet xray || { err "xray 启动失败，查看: journalctl -u xray -n 50"; exit 1; }
 log "xray 服务已启动 (port ${PORT})"
@@ -144,7 +156,8 @@ fi
 SERVER_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null \
   || curl -4 -fsS --max-time 10 https://api.ip.sb/ip 2>/dev/null \
   || curl -4 -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null \
-  || hostname -I | awk '{print $1}')
+  || true)
+[ -n "$SERVER_IP" ] || { err "无法获取公网 IPv4 地址，请检查网络后重试"; exit 1; }
 
 LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
 

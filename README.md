@@ -30,11 +30,11 @@ cat /usr/local/etc/xray/node-link.txt
 | `DEST` | `www.microsoft.com:443` | Reality 伪装目标 |
 | `SNI` | `www.microsoft.com` | 伪装 SNI |
 | `NODE_NAME` | `vps-reality` | 节点名称 |
-| `XRAY_VERSION` | latest | 指定 Xray 版本，如 `v25.8.3` |
+| `XRAY_VERSION` | latest | 指定 Xray 版本，如 `25.8.3` 或 `v25.8.3` |
 
 ## 说明
 
-- 依赖：Linux x86_64 / aarch64，root 权限
+- 依赖：Linux x86_64 / aarch64 / armv7，root 权限
 - 防火墙：脚本会尽力放行端口；云厂商安全组需自行放行 TCP 端口
 - 产物：节点链接保存在 `/usr/local/etc/xray/node-link.txt`（权限 600），二维码 PNG 在 `/usr/local/etc/xray/node-qr.png`
 - 客户端：Clash Verge / v2rayN / NekoBox 等，导入输出的 `vless://` 链接
