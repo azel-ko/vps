@@ -17,6 +17,7 @@ err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
 [[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; exit 1; }
 [[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
+[[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { err "NODE_NAME 仅支持字母、数字、点、下划线和连字符"; exit 1; }
 
 # ---------- port occupied check ----------
 if command -v ss >/dev/null 2>&1 && ss -tlnH "sport = :${PORT}" 2>/dev/null | grep -q .; then
@@ -165,6 +166,37 @@ LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision
 LINK_FILE=/usr/local/etc/xray/node-link.txt
 printf '%s\n' "$LINK" > "$LINK_FILE"
 chmod 600 "$LINK_FILE"
+CLASH_FILE=/usr/local/etc/xray/clash.yaml
+cat > "$CLASH_FILE" <<EOF
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+proxies:
+  - name: "${NAME}"
+    type: vless
+    server: ${SERVER_IP}
+    port: ${PORT}
+    uuid: ${UUID}
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: ${SNI}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${PUBLIC_KEY}
+      short-id: "${SHORT_ID}"
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "${NAME}"
+      - DIRECT
+rules:
+  - MATCH,PROXY
+EOF
+chmod 600 "$CLASH_FILE"
 QR_FILE=/usr/local/etc/xray/node-qr.png
 if command -v qrencode >/dev/null 2>&1; then
   qrencode -o "$QR_FILE" -s 8 "$LINK" 2>/dev/null && chmod 600 "$QR_FILE" || rm -f "$QR_FILE"
@@ -184,5 +216,6 @@ fi
 echo "=============================================="
 log "完成。客户端导入上面的 vless:// 链接即可。"
 log "链接已保存: ${LINK_FILE}"
+log "Clash/Mihomo 配置已保存: ${CLASH_FILE}（在客户端以配置文件方式导入）"
 [ -f "$QR_FILE" ] && log "二维码已保存: ${QR_FILE}"
 log "注意: 云厂商安全组/面板防火墙也要放行 TCP ${PORT}。"
