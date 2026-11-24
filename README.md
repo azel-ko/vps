@@ -1,52 +1,45 @@
 # vps
 
-一键在 VPS 上部署 Xray VLESS + Reality 与 Hysteria 2，生成包含两个协议的 Clash/Mihomo 配置和 Base64 订阅，并分别输出两个节点二维码。
+在一台 Linux VPS 上部署 VLESS + Reality 和 Hysteria 2。默认使用 TCP 443 和 UDP 443。
 
-## 使用
+## 安装与更新
 
-在 VPS 上以 root 执行：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh | bash
-```
-
-或下载后运行：
+需要 systemd，支持 x86_64、aarch64 和 armv7。云安全组需同时放行 TCP 和 UDP。
 
 ```bash
-bash install.sh
+curl -fL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh -o install.sh && sudo bash install.sh
 ```
 
-忘记链接时找回：
+更新时重新运行同一条命令，并沿用原来使用的自定义参数。每次成功更新都会轮换 VLESS UUID、Reality 密钥和短 ID，以及 HY2 密码和证书。旧节点及二维码随即失效，请重新导入。
 
-```bash
-cat /usr/local/etc/xray/node-link.txt
-```
+脚本校验两个安装包的 SHA-256，生成新文件后再切换服务。切换失败时会尝试恢复原文件和服务状态。
 
-## 可选环境变量
+## 客户端文件
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `PORT` | `443` | 监听端口 |
-| `DEST` | `www.microsoft.com:443` | Reality 伪装目标 |
-| `SNI` | `www.microsoft.com` | 伪装 SNI |
-| `NODE_NAME` | `vps-reality` | 节点名称 |
-| `XRAY_VERSION` | latest | 指定 Xray 版本，如 `25.8.3` 或 `v25.8.3` |
-| `HY2_VERSION` | latest | 指定 Hysteria 版本；下载文件会按 GitHub 官方发布摘要校验 |
-| `HY2_SNI` | `hy2.local` | HY2 TLS SNI；脚本生成自签名证书并在客户端配置证书指纹固定 |
+从 VPS 的 `/usr/local/etc/xray/` 获取以下文件。文件含节点凭据，默认仅 root 可读。
 
-## 说明
+| 文件 | 用法 |
+| --- | --- |
+| `clash.yaml` | 导入 Clash Verge / Mihomo，包含双节点、分流规则和 DNS |
+| `subscription.txt` | 两条节点 URI 的 Base64 文本，适用于支持该格式的客户端 |
+| `node-link.txt` / `node-qr.png` | VLESS 链接 / 扫码导入 |
+| `hy2-link.txt` / `node-hy2-qr.png` | HY2 链接 / 扫码导入，客户端需支持证书指纹校验 |
 
-- 依赖：Linux x86_64 / aarch64 / armv7，root 权限
-- 防火墙：脚本会尽力放行 TCP 和 UDP 的 `${PORT}`；云厂商安全组也需分别放行 TCP 与 UDP 端口
-- 服务：VLESS + Reality 由 `xray.service` 监听 TCP；Hysteria 2 由 `hysteria.service` 监听同号 UDP 端口
-- 双协议订阅：`/usr/local/etc/xray/subscription.txt` 是包含两条节点 URI 的 Base64 订阅；`/usr/local/etc/xray/clash.yaml` 是同时含两个节点的 Clash/Mihomo 配置
-- 节点链接：VLESS 保存在 `/usr/local/etc/xray/node-link.txt`，HY2 保存在 `/usr/local/etc/xray/hy2-link.txt`；均为权限 600
-- 二维码：`node-qr.png` 是 VLESS；`node-hy2-qr.png` 是 HY2。每张二维码对应一个节点。Clash Verge / Mihomo 可直接导入包含双节点的 `clash.yaml`
-- HY2 使用脚本生成的自签名 TLS 证书，客户端配置了 SHA-256 指纹固定；重新运行脚本会生成新凭据，需要重新导入新配置/二维码
-- 网络识别：Hysteria 默认模仿 HTTP/3/QUIC；某些网络可能限速或阻断 UDP/QUIC，协议特征识别或封禁风险无法保证为零。Salamander 混淆是可选手段，也不保证避免识别或封 IP
-- 兼容性：安装需要 `unzip`、`qrencode`、`openssl` 和 `python3`；支持 Linux x86_64 / aarch64 / armv7
-- 卸载：`systemctl disable --now xray hysteria && rm -f /etc/systemd/system/xray.service /etc/systemd/system/hysteria.service /usr/local/bin/xray /usr/local/bin/hysteria && rm -rf /usr/local/etc/xray /usr/local/share/xray`
+Clash 配置默认直连 VPS IP、局域网和中国大陆流量，其余走 `PROXY`。DNS 使用 Fake IP，中国大陆域名使用国内 DoH，其他域名经代理走 DoH。局域网域名交给系统 DNS。节点二维码只包含连接信息。
 
-## License
+## 可选参数
 
-MIT
+自定义时可执行 `sudo env PORT=8443 NODE_NAME=my-vps bash install.sh`。
+
+| 参数 | 默认值 |
+| --- | --- |
+| `PORT` | `443`，两种协议共用端口号 |
+| `SERVER_IP` | 自动检测，可显式指定客户端连接的 IPv4 |
+| `NODE_NAME` | `vps-reality`，HY2 节点名追加 `-hy2` |
+| `DEST` / `SNI` | `www.microsoft.com:443` / `www.microsoft.com` |
+| `HY2_SNI` | `hy2.local`，用于生成自签名证书 |
+| `XRAY_VERSION` / `HY2_VERSION` | 最新正式发行版，可指定 `vX.Y.Z` |
+
+查看服务日志：`sudo journalctl -u xray -u hysteria -n 50`。
+
+许可证：MIT。

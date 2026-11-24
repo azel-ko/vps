@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Xray VLESS + Reality and Hysteria 2 一键部署脚本
-# 用法: curl -fsSL <raw-url>/install.sh | bash
+# 用法: sudo bash install.sh
 set -euo pipefail
+umask 077
 
 PORT="${PORT:-443}"
 DEST="${DEST:-www.microsoft.com:443}"
@@ -11,30 +12,44 @@ XRAY_VERSION="${XRAY_VERSION:-}"
 HY2_VERSION="${HY2_VERSION:-}"
 HY2_NAME="${NAME}-hy2"
 HY2_SNI="${HY2_SNI:-hy2.local}"
+SERVER_IP="${SERVER_IP:-}"
 
 log() { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { err "请用 root 运行"; exit 1; }
 
-[[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
+PORT=$((10#$PORT))
 [[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; exit 1; }
 [[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
 [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { err "NODE_NAME 仅支持字母、数字、点、下划线和连字符"; exit 1; }
+[[ "$NAME" != PROXY && "$NAME" != DIRECT && "$NAME" != REJECT ]] || { err "NODE_NAME 与策略名冲突"; exit 1; }
 [[ "$HY2_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "HY2_SNI 格式无效"; exit 1; }
 [[ -z "$HY2_VERSION" || "${HY2_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "HY2_VERSION 格式无效"; exit 1; }
+[[ -z "$XRAY_VERSION" || "${XRAY_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "XRAY_VERSION 格式无效"; exit 1; }
 
-# ---------- port occupied check ----------
-if command -v ss >/dev/null 2>&1 && ss -tlnH "sport = :${PORT}" 2>/dev/null | grep -q .; then
-  if ! pgrep -x xray >/dev/null 2>&1; then
-    err "端口 ${PORT} 已被其他进程占用，请换 PORT 或先释放端口"; exit 1
-  fi
-fi
-if command -v ss >/dev/null 2>&1 && ss -ulnH "sport = :${PORT}" 2>/dev/null | grep -q .; then
-  if ! pgrep -x hysteria >/dev/null 2>&1; then
-    err "UDP 端口 ${PORT} 已被其他进程占用，请换 PORT 或先释放端口"; exit 1
-  fi
-fi
+for cmd in systemctl ss flock; do
+  command -v "$cmd" >/dev/null || { err "需要 $cmd"; exit 1; }
+done
+[[ -d /run/systemd/system ]] || { err "需要运行中的 systemd"; exit 1; }
+exec 9>/run/lock/vps-install.lock
+flock -n 9 || { err "已有安装或更新正在运行"; exit 1; }
+
+check_port() {
+  local protocol=$1 unit=$2 pid listeners line
+  listeners=$(ss -Hlnp "-$protocol" "sport = :${PORT}")
+  [[ -n "$listeners" ]] || return 0
+  pid=$(systemctl show -p MainPID --value "$unit" || true)
+  while IFS= read -r line; do
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ || "$line" != *"pid=$pid,"* ]]; then
+      err "${PORT} 端口（-$protocol）已被 $unit 之外的进程占用"
+      return 1
+    fi
+  done <<< "$listeners"
+}
+check_port t xray.service
+check_port u hysteria.service
 
 # ---------- arch ----------
 case "$(uname -m)" in
@@ -45,62 +60,65 @@ case "$(uname -m)" in
 esac
 
 # ---------- dependencies ----------
-if ! command -v unzip >/dev/null 2>&1 || ! command -v qrencode >/dev/null 2>&1 \
-  || ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+missing=()
+for cmd in curl unzip qrencode openssl python3; do
+  command -v "$cmd" >/dev/null || missing+=("$cmd")
+done
+if ((${#missing[@]})); then
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq unzip qrencode openssl python3 >/dev/null
+    apt-get update -qq && apt-get install -y -qq "${missing[@]}" >/dev/null
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y unzip qrencode openssl python3 >/dev/null
+    dnf install -y "${missing[@]}" >/dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y unzip qrencode openssl python3 >/dev/null
+    yum install -y "${missing[@]}" >/dev/null
+  else
+    err "请先安装依赖：${missing[*]}"; exit 1
   fi
 fi
-command -v unzip >/dev/null 2>&1 || { err "需要 unzip"; exit 1; }
-command -v qrencode >/dev/null 2>&1 || { err "需要 qrencode 以生成节点二维码"; exit 1; }
-command -v openssl >/dev/null 2>&1 || { err "需要 openssl 以生成 HY2 TLS 证书"; exit 1; }
-command -v python3 >/dev/null 2>&1 || { err "需要 python3 以校验 Hysteria 发布文件"; exit 1; }
-
-# ---------- download xray ----------
-if [ -z "$XRAY_VERSION" ]; then
-  XRAY_VERSION=$(curl -fsSL --max-time 20 https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -oP '"tag_name":\s*"v\K[^"]+')
-fi
-XRAY_VERSION="${XRAY_VERSION#v}"
-[ -n "$XRAY_VERSION" ] || { err "获取 Xray 版本失败，可用 XRAY_VERSION=vX.Y.Z 指定"; exit 1; }
-log "Xray 版本: v$XRAY_VERSION"
-
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-cd "$TMP"
-curl -fsSL --retry 3 -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-${XRAY_ARCH}.zip"
-unzip -q xray.zip
-
-install -m 755 xray /usr/local/bin/xray
-mkdir -p /usr/local/share/xray /usr/local/etc/xray
-for f in geoip.dat geosite.dat; do
-  [ -f "$f" ] && install -m 644 "$f" "/usr/local/share/xray/$f"
+for cmd in "${missing[@]}"; do
+  command -v "$cmd" >/dev/null || { err "需要 $cmd"; exit 1; }
 done
-log "Xray 已安装"
 
-# ---------- download Hysteria 2 ----------
-if [ -z "$HY2_VERSION" ]; then
-  HY2_RELEASE=$(curl -fsSL --max-time 20 https://api.github.com/repos/apernet/hysteria/releases/latest)
-  HY2_TAG=$(printf '%s' "$HY2_RELEASE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
-else
-  HY2_TAG="app/v${HY2_VERSION#v}"
-  HY2_RELEASE=$(curl -fsSL --max-time 20 "https://api.github.com/repos/apernet/hysteria/releases/tags/${HY2_TAG//\//%2F}")
+# ---------- public IPv4 and verified downloads ----------
+if [[ -z "$SERVER_IP" ]]; then
+  SERVER_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org \
+    || curl -4 -fsS --max-time 10 https://api.ip.sb/ip \
+    || curl -4 -fsS --max-time 10 https://ipinfo.io/ip \
+    || true)
 fi
-HY2_ASSET="hysteria-linux-${HY2_ARCH}"
-HY2_DIGEST=$(printf '%s' "$HY2_RELEASE" | python3 -c 'import json,sys; d=json.load(sys.stdin); n=sys.argv[1]; a=next((x for x in d.get("assets",[]) if x["name"]==n),None); print((a or {}).get("digest") or "")' "$HY2_ASSET")
-[[ "$HY2_DIGEST" =~ ^sha256:[a-fA-F0-9]{64}$ ]] || { err "无法从 Hysteria 官方发布信息获取 ${HY2_ASSET} 的 SHA-256"; exit 1; }
-HY2_TAG="${HY2_TAG#app/}"
-log "Hysteria 版本: ${HY2_TAG#v}"
-curl -fsSL --retry 3 -o hysteria "https://github.com/apernet/hysteria/releases/download/app%2F${HY2_TAG}/${HY2_ASSET}"
-printf '%s  %s\n' "${HY2_DIGEST#sha256:}" hysteria | sha256sum -c - >/dev/null || { err "Hysteria 下载文件校验失败"; exit 1; }
-install -m 755 hysteria /usr/local/bin/hysteria
-log "Hysteria 已安装并通过 SHA-256 校验"
+SERVER_IP=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Address(sys.argv[1].strip()))' "$SERVER_IP" 2>/dev/null) \
+  || { err "无法获取有效 IPv4 地址，可以显式设置 SERVER_IP"; exit 1; }
+
+TMP=$(mktemp -d)
+trap 'rm -rf -- "$TMP"' EXIT
+cd "$TMP"
+
+download_release() {
+  local repo=$1 tag=$2 asset=$3 out=$4 endpoint=latest metadata version digest url
+  if [[ -n "$tag" ]]; then endpoint="tags/${tag//\//%2F}"; fi
+  metadata=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$repo/releases/$endpoint" | python3 -c '
+import json, sys
+release = json.load(sys.stdin)
+asset = next((item for item in release["assets"] if item["name"] == sys.argv[1]), {})
+print(release["tag_name"], asset.get("digest") or "-", asset.get("browser_download_url") or "-")
+' "$asset") || { err "读取 $repo 发布信息失败"; return 1; }
+  read -r version digest url <<< "$metadata"
+  [[ "$digest" =~ ^sha256:[a-fA-F0-9]{64}$ && "$url" == https://github.com/* ]] \
+    || { err "找不到 $repo $version 的 $asset 或 SHA-256 摘要"; return 1; }
+  curl -fsSL --retry 3 --max-time 120 -o "$out" "$url" || return 1
+  printf '%s  %s\n' "${digest#sha256:}" "$out" | sha256sum -c - >/dev/null \
+    || { err "$asset SHA-256 校验失败"; return 1; }
+  log "$repo $version 下载并校验完成"
+}
+
+download_release XTLS/Xray-core "${XRAY_VERSION:+v${XRAY_VERSION#v}}" "Xray-linux-${XRAY_ARCH}.zip" xray.zip
+unzip -q xray.zip -d xray-release
+chmod 755 xray-release/xray
+download_release apernet/hysteria "${HY2_VERSION:+app/v${HY2_VERSION#v}}" "hysteria-linux-${HY2_ARCH}" hysteria
 
 # ---------- keys ----------
-UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
-KEYS=$(/usr/local/bin/xray x25519)
+UUID=$(xray-release/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
+KEYS=$(xray-release/xray x25519)
 PRIVATE_KEY=$(printf '%s\n' "$KEYS" | sed -nE 's/^Private(Key| key):[[:space:]]*([^[:space:]]+).*/\2/p')
 PUBLIC_KEY=$(printf '%s\n' "$KEYS" | sed -nE 's/^(PublicKey|Public key|Password|Password \(PublicKey\)):[[:space:]]*([^[:space:]]+).*/\2/p')
 [ -n "$PRIVATE_KEY" ] && [ -n "$PUBLIC_KEY" ] || { err "生成 Reality 密钥失败"; exit 1; }
@@ -108,14 +126,8 @@ SHORT_ID=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 log "密钥已生成"
 
 # ---------- config ----------
-if [ -f /usr/local/etc/xray/config.json ]; then
-  cp /usr/local/etc/xray/config.json "/usr/local/etc/xray/config.json.bak.$(date +%Y%m%d%H%M%S)"
-fi
 XRAY_GROUP=$(id -gn nobody)
-chown root:"$XRAY_GROUP" /usr/local/etc/xray
-chmod 750 /usr/local/etc/xray
-install -o root -g "$XRAY_GROUP" -m 640 /dev/null /usr/local/etc/xray/config.json
-cat > /usr/local/etc/xray/config.json <<EOF
+cat > config.json <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -147,11 +159,11 @@ cat > /usr/local/etc/xray/config.json <<EOF
   "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
 }
 EOF
-/usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
-log "配置已写入 /usr/local/etc/xray/config.json"
+xray-release/xray run -test -config config.json > xray-check.log 2>&1 \
+  || { err "Xray 新配置校验失败，请检查版本、端口和 Reality 参数"; exit 1; }
 
 # ---------- systemd ----------
-cat > /etc/systemd/system/xray.service <<'EOF'
+cat > xray.service <<'EOF'
 [Unit]
 Description=Xray Service
 After=network.target nss-lookup.target
@@ -169,41 +181,24 @@ RestartPreventExitStatus=23
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable xray
-systemctl restart xray 2>/dev/null || systemctl start xray
-sleep 1
-systemctl is-active --quiet xray || { err "xray 启动失败，查看: journalctl -u xray -n 50"; exit 1; }
-log "xray 服务已启动 (port ${PORT})"
-
 # ---------- Hysteria 2 config and service ----------
 HY2_DIR=/usr/local/etc/xray/hy2
-mkdir -p "$HY2_DIR"
-chown root:"$XRAY_GROUP" "$HY2_DIR"
-chmod 750 "$HY2_DIR"
 HY2_PASSWORD=$(openssl rand -hex 32)
-HY2_KEY="$HY2_DIR/server.key"
-HY2_CERT="$HY2_DIR/server.crt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
   -subj "/CN=${HY2_SNI}" -addext "subjectAltName=DNS:${HY2_SNI}" \
-  -keyout "$HY2_KEY" -out "$HY2_CERT" >/dev/null 2>&1
-chown root:"$XRAY_GROUP" "$HY2_KEY" "$HY2_CERT"
-chmod 640 "$HY2_KEY"
-chmod 644 "$HY2_CERT"
-HY2_FINGERPRINT=$(openssl x509 -noout -fingerprint -sha256 -in "$HY2_CERT" | sed 's/^[^=]*=//; s/://g' | tr 'A-F' 'a-f')
-HY2_CONFIG="$HY2_DIR/config.yaml"
-cat > "$HY2_CONFIG" <<EOF
+  -keyout server.key -out server.crt >/dev/null 2>&1 \
+  || { err "HY2 证书生成失败"; exit 1; }
+HY2_FINGERPRINT=$(openssl x509 -noout -fingerprint -sha256 -in server.crt | sed 's/^[^=]*=//; s/://g' | tr 'A-F' 'a-f')
+cat > hy2.yaml <<EOF
 listen: 0.0.0.0:${PORT}
 tls:
-  cert: ${HY2_CERT}
-  key: ${HY2_KEY}
+  cert: ${HY2_DIR}/server.crt
+  key: ${HY2_DIR}/server.key
 auth:
   type: password
-  password: ${HY2_PASSWORD}
+  password: "${HY2_PASSWORD}"
 EOF
-chown root:"$XRAY_GROUP" "$HY2_CONFIG"
-chmod 640 "$HY2_CONFIG"
-cat > /etc/systemd/system/hysteria.service <<EOF
+cat > hysteria.service <<EOF
 [Unit]
 Description=Hysteria 2 Service
 After=network.target
@@ -224,52 +219,47 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload
-systemctl enable hysteria
-systemctl restart hysteria 2>/dev/null || systemctl start hysteria
-sleep 1
-systemctl is-active --quiet hysteria || { err "Hysteria 启动失败，查看: journalctl -u hysteria -n 50"; exit 1; }
-log "Hysteria 2 服务已启动 (UDP ${PORT})"
 
-# ---------- firewall (best effort) ----------
-if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
-  ufw allow "${PORT}/udp" >/dev/null 2>&1 || true
-elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 || true
-  firewall-cmd --permanent --add-port="${PORT}/udp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 || true
-elif command -v iptables >/dev/null 2>&1; then
-  iptables -C INPUT -p tcp --dport "${PORT}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "${PORT}" -j ACCEPT
-  iptables -C INPUT -p udp --dport "${PORT}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "${PORT}" -j ACCEPT
-fi
-
-# ---------- public ip ----------
-SERVER_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null \
-  || curl -4 -fsS --max-time 10 https://api.ip.sb/ip 2>/dev/null \
-  || curl -4 -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null \
-  || true)
-[ -n "$SERVER_IP" ] || { err "无法获取公网 IPv4 地址，请检查网络后重试"; exit 1; }
-
+# ---------- staged client files ----------
 LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
 HY2_LINK="hysteria2://${HY2_PASSWORD}@${SERVER_IP}:${PORT}/?sni=${HY2_SNI}&insecure=0&pinSHA256=${HY2_FINGERPRINT}#${HY2_NAME}"
 
-# ---------- persist ----------
-LINK_FILE=/usr/local/etc/xray/node-link.txt
-printf '%s\n' "$LINK" > "$LINK_FILE"
-chmod 600 "$LINK_FILE"
-HY2_LINK_FILE=/usr/local/etc/xray/hy2-link.txt
-printf '%s\n' "$HY2_LINK" > "$HY2_LINK_FILE"
-chmod 600 "$HY2_LINK_FILE"
-SUBSCRIPTION_FILE=/usr/local/etc/xray/subscription.txt
-printf '%s\n%s\n' "$LINK" "$HY2_LINK" | base64 -w 0 > "$SUBSCRIPTION_FILE"
-printf '\n' >> "$SUBSCRIPTION_FILE"
-chmod 600 "$SUBSCRIPTION_FILE"
-CLASH_FILE=/usr/local/etc/xray/clash.yaml
-cat > "$CLASH_FILE" <<EOF
+printf '%s\n' "$LINK" > node-link.txt
+printf '%s\n' "$HY2_LINK" > hy2-link.txt
+cat node-link.txt hy2-link.txt | base64 -w 0 > subscription.txt
+printf '\n' >> subscription.txt
+printf '%s' "$LINK" | qrencode -o node-qr.png -s 8
+printf '%s' "$HY2_LINK" | qrencode -o node-hy2-qr.png -s 8
+cat > clash.yaml <<EOF
 mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '+.lan'
+    - '+.local'
+    - '+.localhost'
+    - '+.home.arpa'
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - 'https://1.1.1.1/dns-query#PROXY'
+    - 'https://8.8.8.8/dns-query#PROXY'
+  nameserver-policy:
+    'geosite:cn': &cn-dns
+      - https://dns.alidns.com/dns-query
+      - https://doh.pub/dns-query
+    '+.cn': *cn-dns
+    '+.lan': system
+    '+.local': system
+    '+.localhost': system
+    '+.home.arpa': system
 proxies:
   - name: "${NAME}"
     type: vless
@@ -280,10 +270,10 @@ proxies:
     tls: true
     udp: true
     flow: xtls-rprx-vision
-    servername: ${SNI}
+    servername: "${SNI}"
     client-fingerprint: chrome
     reality-opts:
-      public-key: ${PUBLIC_KEY}
+      public-key: "${PUBLIC_KEY}"
       short-id: "${SHORT_ID}"
       support-x25519mlkem768: true
   - name: "${HY2_NAME}"
@@ -291,8 +281,8 @@ proxies:
     server: ${SERVER_IP}
     port: ${PORT}
     password: "${HY2_PASSWORD}"
-    sni: ${HY2_SNI}
-    fingerprint: ${HY2_FINGERPRINT}
+    sni: "${HY2_SNI}"
+    fingerprint: "${HY2_FINGERPRINT}"
     skip-cert-verify: false
 proxy-groups:
   - name: PROXY
@@ -302,32 +292,129 @@ proxy-groups:
       - "${HY2_NAME}"
       - DIRECT
 rules:
+  - IP-CIDR,${SERVER_IP}/32,DIRECT,no-resolve
+  - GEOIP,LAN,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,localhost,DIRECT
+  - DOMAIN-SUFFIX,home.arpa,DIRECT
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - GEOSITE,CN,DIRECT
+  - GEOIP,CN,DIRECT
   - MATCH,PROXY
 EOF
-chmod 600 "$CLASH_FILE"
-QR_FILE=/usr/local/etc/xray/node-qr.png
-HY2_QR_FILE=/usr/local/etc/xray/node-hy2-qr.png
-qrencode -o "$QR_FILE" -s 8 "$LINK" 2>/dev/null
-qrencode -o "$HY2_QR_FILE" -s 8 "$HY2_LINK" 2>/dev/null
-chmod 600 "$QR_FILE" "$HY2_QR_FILE"
 
-echo
-echo "=============================================="
-echo " 节点链接:"
-echo " ${LINK}"
-echo " HY2 节点链接:"
-echo " ${HY2_LINK}"
-echo "=============================================="
-echo " VLESS 二维码:"
-qrencode -t ansiutf8 "$LINK"
-echo " HY2 二维码:"
-qrencode -t ansiutf8 "$HY2_LINK"
-echo "=============================================="
-log "完成。Clash/Mihomo 导入 clash.yaml 可同时使用 VLESS + HY2；其他客户端可分别导入节点链接或 subscription.txt。"
-log "链接已保存: ${LINK_FILE}"
-log "HY2 链接已保存: ${HY2_LINK_FILE}"
-log "双协议 Base64 订阅已保存: ${SUBSCRIPTION_FILE}"
-log "Clash/Mihomo 配置已保存: ${CLASH_FILE}（在客户端以配置文件方式导入）"
-log "VLESS 二维码已保存: ${QR_FILE}"
-log "HY2 二维码已保存: ${HY2_QR_FILE}"
-log "注意: 云厂商安全组/面板防火墙也要放行 TCP 和 UDP ${PORT}。"
+# Keep rollback copies private and discard them once both services are ready.
+CONFIG_DIR=/usr/local/etc/xray
+published=() previously_active=() enable_attempts=()
+activated=0 committed=0
+pending_file=''
+mkdir backup
+for unit in xray.service hysteria.service; do
+  if systemctl is-active --quiet "$unit"; then previously_active+=("$unit"); fi
+done
+
+cleanup() {
+  local status=$? failed=0 i target
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  if [[ -n "$pending_file" ]]; then rm -f -- "$pending_file"; fi
+  if (( ! committed && ${#published[@]} )); then
+    err "部署未完成，正在恢复原文件和服务状态"
+    if (( activated )); then
+      systemctl stop xray.service hysteria.service || failed=1
+      for unit in "${enable_attempts[@]}"; do systemctl disable "$unit" || failed=1; done
+    fi
+    for ((i=${#published[@]}-1; i>=0; i--)); do
+      target=${published[i]}
+      if [[ -e "backup/$i" || -L "backup/$i" ]]; then
+        cp -aT -- "backup/$i" "$target" || failed=1
+      else
+        rm -f -- "$target" || failed=1
+      fi
+    done
+    if (( activated )); then
+      systemctl daemon-reload || failed=1
+      for unit in "${previously_active[@]}"; do systemctl start "$unit" || failed=1; done
+    fi
+  fi
+  rm -rf -- "$TMP"
+  if (( failed )); then err "自动恢复未完全成功，请检查服务日志和配置"; exit 1; fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+publish_file() {
+  local source=$1 target=$2 mode=$3 group=${4:-root} i=${#published[@]}
+  if [[ -e "$target" || -L "$target" ]]; then cp -aT -- "$target" "backup/$i"; fi
+  pending_file=$(mktemp "${target}.new.XXXXXXXX")
+  install -o root -g "$group" -m "$mode" -- "$source" "$pending_file"
+  published+=("$target")
+  mv -fT -- "$pending_file" "$target"
+  pending_file=''
+}
+
+mkdir -p /usr/local/bin /usr/local/share/xray
+install -d -o root -g "$XRAY_GROUP" -m 750 "$CONFIG_DIR" "$HY2_DIR"
+publish_file xray-release/xray /usr/local/bin/xray 755
+publish_file hysteria /usr/local/bin/hysteria 755
+for file in geoip.dat geosite.dat; do
+  if [[ -f "xray-release/$file" ]]; then publish_file "xray-release/$file" "/usr/local/share/xray/$file" 644; fi
+done
+publish_file config.json "$CONFIG_DIR/config.json" 640 "$XRAY_GROUP"
+publish_file hy2.yaml "$HY2_DIR/config.yaml" 640 "$XRAY_GROUP"
+publish_file server.key "$HY2_DIR/server.key" 640 "$XRAY_GROUP"
+publish_file server.crt "$HY2_DIR/server.crt" 644
+publish_file xray.service /etc/systemd/system/xray.service 644
+publish_file hysteria.service /etc/systemd/system/hysteria.service 644
+
+listening() {
+  local protocol=$1 unit=$2 pid listeners
+  systemctl is-active --quiet "$unit" || return 1
+  pid=$(systemctl show -p MainPID --value "$unit") || return 1
+  listeners=$(ss -Hlnp "-$protocol" "sport = :${PORT}") || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]
+}
+
+activated=1
+systemctl daemon-reload
+systemctl restart xray.service hysteria.service
+for ((attempt=0; attempt<10; attempt++)); do
+  if listening t xray.service && listening u hysteria.service; then break; fi
+  sleep 1
+done
+if ! listening t xray.service || ! listening u hysteria.service; then
+  err "TCP 或 UDP ${PORT} 未就绪，检查 journalctl -u xray -u hysteria"
+  exit 1
+fi
+for unit in xray.service hysteria.service; do
+  if ! systemctl is-enabled --quiet "$unit"; then
+    enable_attempts+=("$unit")
+    systemctl enable "$unit"
+  fi
+done
+for file in clash.yaml subscription.txt node-link.txt hy2-link.txt node-qr.png node-hy2-qr.png; do
+  publish_file "$file" "$CONFIG_DIR/$file" 600
+done
+committed=1
+
+# ---------- firewall (best effort) ----------
+for protocol in tcp udp; do
+  if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
+    ufw allow "${PORT}/$protocol" >/dev/null || err "ufw 未能放行 ${PORT}/$protocol"
+  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${PORT}/$protocol" >/dev/null && firewall-cmd --reload >/dev/null \
+      || err "firewalld 未能放行 ${PORT}/$protocol"
+  elif command -v iptables >/dev/null; then
+    iptables -C INPUT -p "$protocol" --dport "$PORT" -j ACCEPT 2>/dev/null \
+      || iptables -I INPUT -p "$protocol" --dport "$PORT" -j ACCEPT \
+      || err "iptables 未能放行 ${PORT}/$protocol"
+  fi
+done
+
+log "VLESS 已监听 TCP ${PORT}，HY2 已监听 UDP ${PORT}。云安全组需同时放行。"
+log "已生成新凭据，旧节点配置失效。"
+log "在 ${CONFIG_DIR}/ 获取 clash.yaml、subscription.txt、节点链接和二维码。"
