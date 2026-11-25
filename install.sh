@@ -39,7 +39,7 @@ ANYTLS_PORT=$((10#$ANYTLS_PORT))
 [[ -z "$HY2_VERSION" || "${HY2_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "HY2_VERSION 格式无效"; exit 1; }
 [[ -z "$XRAY_VERSION" || "${XRAY_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "XRAY_VERSION 格式无效"; exit 1; }
 
-for cmd in systemctl ss flock; do
+for cmd in systemctl ss flock sysctl; do
   command -v "$cmd" >/dev/null || { err "需要 $cmd"; exit 1; }
 done
 [[ -d /run/systemd/system ]] || { err "需要运行中的 systemd"; exit 1; }
@@ -221,6 +221,11 @@ tls:
 auth:
   type: password
   password: "${HY2_PASSWORD}"
+quic:
+  initStreamReceiveWindow: 26843545
+  maxStreamReceiveWindow: 26843545
+  initConnReceiveWindow: 67108864
+  maxConnReceiveWindow: 67108864
 EOF
 cat > hysteria.service <<EOF
 [Unit]
@@ -339,6 +344,10 @@ proxies:
     sni: "${HY2_SNI}"
     fingerprint: "${HY2_FINGERPRINT}"
     skip-cert-verify: false
+    initial-stream-receive-window: 26843545
+    max-stream-receive-window: 26843545
+    initial-connection-receive-window: 67108864
+    max-connection-receive-window: 67108864
   - name: "${NAME}-tuic"
     type: tuic
     server: ${SERVER_IP}
@@ -387,6 +396,9 @@ EOF
 CONFIG_DIR=/usr/local/etc/xray
 published=() previously_active=() enable_attempts=()
 activated=0 committed=0
+sysctl_applied=0
+previous_rmem=$(sysctl -n net.core.rmem_max)
+previous_wmem=$(sysctl -n net.core.wmem_max)
 pending_file=''
 mkdir backup
 for unit in xray.service hysteria.service tuic-sing-box.service; do
@@ -413,6 +425,9 @@ cleanup() {
         rm -f -- "$target" || failed=1
       fi
     done
+    if (( sysctl_applied )); then
+      sysctl -w "net.core.rmem_max=${previous_rmem}" "net.core.wmem_max=${previous_wmem}" >/dev/null || failed=1
+    fi
     if (( activated )); then
       systemctl daemon-reload || failed=1
       for unit in "${previously_active[@]}"; do systemctl start "$unit" || failed=1; done
@@ -452,6 +467,17 @@ publish_file xray.service /etc/systemd/system/xray.service 644
 publish_file hysteria.service /etc/systemd/system/hysteria.service 644
 publish_file tuic.json "$CONFIG_DIR/tuic/config.json" 640 "$XRAY_GROUP"
 publish_file tuic-sing-box.service /etc/systemd/system/tuic-sing-box.service 644
+
+cat > udp-buffers.conf <<'EOF'
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+mkdir -p /etc/sysctl.d
+publish_file udp-buffers.conf /etc/sysctl.d/90-vps-udp-buffers.conf 644
+sysctl_applied=1
+sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 >/dev/null
+[[ $(sysctl -n net.core.rmem_max) == 16777216 && $(sysctl -n net.core.wmem_max) == 16777216 ]] \
+  || { err "UDP 缓冲区上限未生效"; exit 1; }
 
 listening() {
   local protocol=$1 unit=$2 port=${3:-$PORT} pid listeners

@@ -14,6 +14,10 @@ curl -fL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh -o instal
 
 脚本校验安装包的 SHA-256，生成新文件后再切换服务。切换失败时会尝试恢复原文件和服务状态。
 
+部署时会将系统接收和发送缓冲上限 `net.core.rmem_max`、`net.core.wmem_max` 设置为 16 MiB，并写入 `/etc/sysctl.d/90-vps-udp-buffers.conf`。这是系统范围的上限，重启后仍然生效。
+
+HY2 服务端和生成的 Mihomo 节点将 QUIC 单流接收窗口设为 26843545 字节，连接接收窗口设为 67108864 字节。其他客户端需单独配置其接收窗口。
+
 ## 客户端文件
 
 从 VPS 的 `/usr/local/etc/xray/` 获取以下文件。文件含节点凭据，默认仅 root 可读。
