@@ -1,18 +1,18 @@
 # vps
 
-在一台 Linux VPS 上部署 VLESS + Reality 和 Hysteria 2。默认使用 TCP 443 和 UDP 443。
+在一台 Linux VPS 上部署 VLESS + Reality、Hysteria 2、TUIC 和 AnyTLS。默认使用 TCP 443、UDP 443、UDP 8443 和 TCP 8443。
 
 ## 安装与更新
 
-需要 systemd，支持 x86_64、aarch64 和 armv7。云安全组需同时放行 TCP 和 UDP。
+需要 systemd，支持 x86_64、aarch64 和 armv7。云安全组需放行 TCP 443、UDP 443、UDP 8443 和 TCP 8443，使用自定义端口时应放行对应端口。
 
 ```bash
 curl -fL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh -o install.sh && sudo bash install.sh
 ```
 
-更新时重新运行同一条命令，并沿用原来使用的自定义参数。每次成功更新都会轮换 VLESS UUID、Reality 密钥和短 ID，以及 HY2 密码和证书。旧节点及二维码随即失效，请重新导入。
+更新时重新运行同一条命令，并沿用原来使用的自定义参数。每次成功更新都会轮换 VLESS UUID、Reality 密钥和短 ID、HY2 密码和证书以及 TUIC 和 AnyTLS 凭据。旧节点及二维码随即失效，请重新导入。
 
-脚本校验两个安装包的 SHA-256，生成新文件后再切换服务。切换失败时会尝试恢复原文件和服务状态。
+脚本校验安装包的 SHA-256，生成新文件后再切换服务。切换失败时会尝试恢复原文件和服务状态。
 
 ## 客户端文件
 
@@ -20,7 +20,7 @@ curl -fL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh -o instal
 
 | 文件 | 用法 |
 | --- | --- |
-| `clash.yaml` | 导入 Clash Verge / Mihomo，包含双节点、分流规则和 DNS |
+| `clash.yaml` | 导入 Clash Verge / Mihomo，包含四个节点、分流规则和 DNS |
 | `subscription.txt` | 两条节点 URI 的 Base64 文本，适用于支持该格式的客户端 |
 | `node-link.txt` / `node-qr.png` | VLESS 链接 / 扫码导入 |
 | `hy2-link.txt` / `node-hy2-qr.png` | HY2 链接 / 扫码导入，客户端需支持证书指纹校验 |
@@ -34,12 +34,15 @@ Clash 配置默认直连 VPS IP、局域网和中国大陆流量，其余走 `PR
 | 参数 | 默认值 |
 | --- | --- |
 | `PORT` | `443`，两种协议共用端口号 |
+| `TUIC_PORT` | `8443`，TUIC 的 UDP 端口，需与 HY2 端口不同 |
+| `ANYTLS_PORT` | `8443`，AnyTLS 的 TCP 端口，需与 VLESS 端口不同 |
+| `SING_BOX_VERSION` | 最新正式发行版，可指定 `vX.Y.Z` |
 | `SERVER_IP` | 自动检测，可显式指定客户端连接的 IPv4 |
 | `NODE_NAME` | `vps-reality`，HY2 节点名追加 `-hy2` |
 | `DEST` / `SNI` | `www.microsoft.com:443` / `www.microsoft.com` |
 | `HY2_SNI` | `hy2.local`，用于生成自签名证书 |
 | `XRAY_VERSION` / `HY2_VERSION` | 最新正式发行版，可指定 `vX.Y.Z` |
 
-查看服务日志：`sudo journalctl -u xray -u hysteria -n 50`。
+查看服务日志：`sudo journalctl -u xray -u hysteria -u tuic-sing-box -n 50`。
 
 许可证：MIT。

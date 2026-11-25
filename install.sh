@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Xray VLESS + Reality and Hysteria 2 一键部署脚本
+# VLESS + Reality、Hysteria 2、TUIC 和 AnyTLS 一键部署脚本
 # 用法: sudo bash install.sh
 set -euo pipefail
 umask 077
 
 PORT="${PORT:-443}"
+TUIC_PORT="${TUIC_PORT:-8443}"
+ANYTLS_PORT="${ANYTLS_PORT:-8443}"
+SING_BOX_VERSION="${SING_BOX_VERSION:-}"
 DEST="${DEST:-www.microsoft.com:443}"
 SNI="${SNI:-www.microsoft.com}"
 NAME="${NODE_NAME:-vps-reality}"
@@ -21,6 +24,13 @@ err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
 
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
 PORT=$((10#$PORT))
+[[ "$TUIC_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$TUIC_PORT >= 1 && 10#$TUIC_PORT <= 65535 )) || { err "TUIC_PORT 必须是 1-65535 的端口号"; exit 1; }
+TUIC_PORT=$((10#$TUIC_PORT))
+[[ "$ANYTLS_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$ANYTLS_PORT >= 1 && 10#$ANYTLS_PORT <= 65535 )) || { err "ANYTLS_PORT 必须是 1-65535 的端口号"; exit 1; }
+ANYTLS_PORT=$((10#$ANYTLS_PORT))
+(( ANYTLS_PORT != PORT )) || { err "ANYTLS_PORT 与 VLESS TCP 端口冲突"; exit 1; }
+(( TUIC_PORT != PORT )) || { err "TUIC_PORT 与 HY2 UDP 端口冲突"; exit 1; }
+[[ -z "$SING_BOX_VERSION" || "${SING_BOX_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "SING_BOX_VERSION 格式无效"; exit 1; }
 [[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; exit 1; }
 [[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
 [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { err "NODE_NAME 仅支持字母、数字、点、下划线和连字符"; exit 1; }
@@ -37,19 +47,21 @@ exec 9>/run/lock/vps-install.lock
 flock -n 9 || { err "已有安装或更新正在运行"; exit 1; }
 
 check_port() {
-  local protocol=$1 unit=$2 pid listeners line
-  listeners=$(ss -Hlnp "-$protocol" "sport = :${PORT}")
+  local protocol=$1 unit=$2 port=${3:-$PORT} pid listeners line
+  listeners=$(ss -Hlnp "-$protocol" "sport = :${port}")
   [[ -n "$listeners" ]] || return 0
   pid=$(systemctl show -p MainPID --value "$unit" || true)
   while IFS= read -r line; do
     if [[ ! "$pid" =~ ^[1-9][0-9]*$ || "$line" != *"pid=$pid,"* ]]; then
-      err "${PORT} 端口（-$protocol）已被 $unit 之外的进程占用"
+      err "${port} 端口（-$protocol）已被 $unit 之外的进程占用"
       return 1
     fi
   done <<< "$listeners"
 }
 check_port t xray.service
 check_port u hysteria.service
+check_port u tuic-sing-box.service "$TUIC_PORT"
+check_port t tuic-sing-box.service "$ANYTLS_PORT"
 
 # ---------- arch ----------
 case "$(uname -m)" in
@@ -61,7 +73,7 @@ esac
 
 # ---------- dependencies ----------
 missing=()
-for cmd in curl unzip qrencode openssl python3; do
+for cmd in curl unzip qrencode openssl python3 tar; do
   command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
 if ((${#missing[@]})); then
@@ -115,6 +127,18 @@ download_release XTLS/Xray-core "${XRAY_VERSION:+v${XRAY_VERSION#v}}" "Xray-linu
 unzip -q xray.zip -d xray-release
 chmod 755 xray-release/xray
 download_release apernet/hysteria "${HY2_VERSION:+app/v${HY2_VERSION#v}}" "hysteria-linux-${HY2_ARCH}" hysteria
+SING_TAG=${SING_BOX_VERSION:+v${SING_BOX_VERSION#v}}
+if [[ -z "$SING_TAG" ]]; then
+  SING_TAG=$(curl -fsSL --max-time 30 https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+fi
+[[ "$SING_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || { err "sing-box 版本格式无效"; exit 1; }
+SING_ARCH=$HY2_ARCH
+[[ "$SING_ARCH" != arm ]] || SING_ARCH=armv7
+SING_ASSET="sing-box-${SING_TAG#v}-linux-${SING_ARCH}"
+download_release SagerNet/sing-box "$SING_TAG" "$SING_ASSET.tar.gz" sing-box.tar.gz
+mkdir sing-box-release
+tar -xzf sing-box.tar.gz -C sing-box-release --strip-components=1 "$SING_ASSET/sing-box"
+chmod 755 sing-box-release/sing-box
 
 # ---------- keys ----------
 UUID=$(xray-release/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid)
@@ -220,6 +244,37 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
 
+# TUIC shares the TLS certificate with Hysteria and uses independent credentials.
+TUIC_UUID=$(cat /proc/sys/kernel/random/uuid)
+TUIC_PASSWORD=$(openssl rand -hex 32)
+ANYTLS_PASSWORD=$(openssl rand -hex 32)
+cat > tuic.json <<EOF
+{"log":{"level":"warn"},"inbounds":[{"type":"tuic","listen":"0.0.0.0","listen_port":${TUIC_PORT},"users":[{"uuid":"${TUIC_UUID}","password":"${TUIC_PASSWORD}"}],"congestion_control":"bbr","tls":{"enabled":true,"alpn":["h3"],"certificate_path":"${HY2_DIR}/server.crt","key_path":"${HY2_DIR}/server.key"}},{"type":"anytls","listen":"0.0.0.0","listen_port":${ANYTLS_PORT},"users":[{"name":"user","password":"${ANYTLS_PASSWORD}"}],"tls":{"enabled":true,"certificate_path":"${HY2_DIR}/server.crt","key_path":"${HY2_DIR}/server.key"}}]}
+EOF
+sed "s|${HY2_DIR}/server.crt|${TMP}/server.crt|g; s|${HY2_DIR}/server.key|${TMP}/server.key|g" tuic.json > tuic-check.json
+sing-box-release/sing-box check -c tuic-check.json || { err "TUIC 或 AnyTLS 配置校验失败"; exit 1; }
+cat > tuic-sing-box.service <<EOF
+[Unit]
+Description=TUIC sing-box service
+After=network-online.target
+
+[Service]
+User=nobody
+Group=${XRAY_GROUP}
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/tuic-sing-box run -c /usr/local/etc/xray/tuic/config.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 # ---------- staged client files ----------
 LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
 HY2_LINK="hysteria2://${HY2_PASSWORD}@${SERVER_IP}:${PORT}/?sni=${HY2_SNI}&insecure=0&pinSHA256=${HY2_FINGERPRINT}#${HY2_NAME}"
@@ -284,12 +339,36 @@ proxies:
     sni: "${HY2_SNI}"
     fingerprint: "${HY2_FINGERPRINT}"
     skip-cert-verify: false
+  - name: "${NAME}-tuic"
+    type: tuic
+    server: ${SERVER_IP}
+    port: ${TUIC_PORT}
+    uuid: "${TUIC_UUID}"
+    password: "${TUIC_PASSWORD}"
+    sni: "${HY2_SNI}"
+    fingerprint: "${HY2_FINGERPRINT}"
+    skip-cert-verify: false
+    alpn: [h3]
+    congestion-controller: bbr
+    udp-relay-mode: native
+  - name: "${NAME}-anytls"
+    type: anytls
+    server: ${SERVER_IP}
+    port: ${ANYTLS_PORT}
+    password: "${ANYTLS_PASSWORD}"
+    sni: "${HY2_SNI}"
+    fingerprint: "${HY2_FINGERPRINT}"
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    udp: true
 proxy-groups:
   - name: PROXY
     type: select
     proxies:
       - "${NAME}"
       - "${HY2_NAME}"
+      - "${NAME}-tuic"
+      - "${NAME}-anytls"
       - DIRECT
 rules:
   - IP-CIDR,${SERVER_IP}/32,DIRECT,no-resolve
@@ -310,7 +389,7 @@ published=() previously_active=() enable_attempts=()
 activated=0 committed=0
 pending_file=''
 mkdir backup
-for unit in xray.service hysteria.service; do
+for unit in xray.service hysteria.service tuic-sing-box.service; do
   if systemctl is-active --quiet "$unit"; then previously_active+=("$unit"); fi
 done
 
@@ -323,7 +402,7 @@ cleanup() {
   if (( ! committed && ${#published[@]} )); then
     err "部署未完成，正在恢复原文件和服务状态"
     if (( activated )); then
-      systemctl stop xray.service hysteria.service || failed=1
+      systemctl stop xray.service hysteria.service tuic-sing-box.service || failed=1
       for unit in "${enable_attempts[@]}"; do systemctl disable "$unit" || failed=1; done
     fi
     for ((i=${#published[@]}-1; i>=0; i--)); do
@@ -358,9 +437,10 @@ publish_file() {
 }
 
 mkdir -p /usr/local/bin /usr/local/share/xray
-install -d -o root -g "$XRAY_GROUP" -m 750 "$CONFIG_DIR" "$HY2_DIR"
+install -d -o root -g "$XRAY_GROUP" -m 750 "$CONFIG_DIR" "$HY2_DIR" "$CONFIG_DIR/tuic"
 publish_file xray-release/xray /usr/local/bin/xray 755
 publish_file hysteria /usr/local/bin/hysteria 755
+publish_file sing-box-release/sing-box /usr/local/bin/tuic-sing-box 755
 for file in geoip.dat geosite.dat; do
   if [[ -f "xray-release/$file" ]]; then publish_file "xray-release/$file" "/usr/local/share/xray/$file" 644; fi
 done
@@ -370,27 +450,29 @@ publish_file server.key "$HY2_DIR/server.key" 640 "$XRAY_GROUP"
 publish_file server.crt "$HY2_DIR/server.crt" 644
 publish_file xray.service /etc/systemd/system/xray.service 644
 publish_file hysteria.service /etc/systemd/system/hysteria.service 644
+publish_file tuic.json "$CONFIG_DIR/tuic/config.json" 640 "$XRAY_GROUP"
+publish_file tuic-sing-box.service /etc/systemd/system/tuic-sing-box.service 644
 
 listening() {
-  local protocol=$1 unit=$2 pid listeners
+  local protocol=$1 unit=$2 port=${3:-$PORT} pid listeners
   systemctl is-active --quiet "$unit" || return 1
   pid=$(systemctl show -p MainPID --value "$unit") || return 1
-  listeners=$(ss -Hlnp "-$protocol" "sport = :${PORT}") || return 1
+  listeners=$(ss -Hlnp "-$protocol" "sport = :${port}") || return 1
   [[ "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]
 }
 
 activated=1
 systemctl daemon-reload
-systemctl restart xray.service hysteria.service
+systemctl restart xray.service hysteria.service tuic-sing-box.service
 for ((attempt=0; attempt<10; attempt++)); do
-  if listening t xray.service && listening u hysteria.service; then break; fi
+  if listening t xray.service && listening u hysteria.service && listening u tuic-sing-box.service "$TUIC_PORT" && listening t tuic-sing-box.service "$ANYTLS_PORT"; then break; fi
   sleep 1
 done
-if ! listening t xray.service || ! listening u hysteria.service; then
-  err "TCP 或 UDP ${PORT} 未就绪，检查 journalctl -u xray -u hysteria"
+if ! listening t xray.service || ! listening u hysteria.service || ! listening u tuic-sing-box.service "$TUIC_PORT" || ! listening t tuic-sing-box.service "$ANYTLS_PORT"; then
+  err "代理端口未就绪，检查 journalctl -u xray -u hysteria -u tuic-sing-box"
   exit 1
 fi
-for unit in xray.service hysteria.service; do
+for unit in xray.service hysteria.service tuic-sing-box.service; do
   if ! systemctl is-enabled --quiet "$unit"; then
     enable_attempts+=("$unit")
     systemctl enable "$unit"
@@ -415,6 +497,20 @@ for protocol in tcp udp; do
   fi
 done
 
-log "VLESS 已监听 TCP ${PORT}，HY2 已监听 UDP ${PORT}。云安全组需同时放行。"
+if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
+  ufw allow "${TUIC_PORT}/udp" >/dev/null || err "ufw 未能放行 ${TUIC_PORT}/udp"
+elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port="${TUIC_PORT}/udp" >/dev/null && firewall-cmd --reload >/dev/null || err "firewalld 未能放行 ${TUIC_PORT}/udp"
+elif command -v iptables >/dev/null; then
+  iptables -C INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT || err "iptables 未能放行 ${TUIC_PORT}/udp"
+fi
+if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
+  ufw allow "${ANYTLS_PORT}/tcp" >/dev/null || err "ufw 未能放行 ${ANYTLS_PORT}/tcp"
+elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port="${ANYTLS_PORT}/tcp" >/dev/null && firewall-cmd --reload >/dev/null || err "firewalld 未能放行 ${ANYTLS_PORT}/tcp"
+elif command -v iptables >/dev/null; then
+  iptables -C INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT || err "iptables 未能放行 ${ANYTLS_PORT}/tcp"
+fi
+log "VLESS 已监听 TCP ${PORT}，HY2 已监听 UDP ${PORT}，TUIC 已监听 UDP ${TUIC_PORT}，AnyTLS 已监听 TCP ${ANYTLS_PORT}。云安全组需同时放行。"
 log "已生成新凭据，旧节点配置失效。"
 log "在 ${CONFIG_DIR}/ 获取 clash.yaml、subscription.txt、节点链接和二维码。"
