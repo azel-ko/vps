@@ -16,6 +16,8 @@ curl -fL https://raw.githubusercontent.com/azel-ko/vps/main/install.sh -o instal
 
 部署时会将系统接收和发送缓冲上限 `net.core.rmem_max`、`net.core.wmem_max` 设置为 16 MiB，并写入 `/etc/sysctl.d/90-vps-udp-buffers.conf`。这是系统范围的上限，重启后仍然生效。
 
+部署时会启用系统级 TCP BBR，并通过 `/etc/modules-load.d/90-vps-tcp-bbr.conf` 和 `/etc/sysctl.d/90-vps-tcp-bbr.conf` 持久化。需要内核支持 BBR；原有网络队列算法保持不变。TCP 设置作用于新建连接。
+
 HY2 服务端和生成的 Mihomo 节点将 QUIC 单流接收窗口设为 26843545 字节，连接接收窗口设为 67108864 字节。其他客户端需单独配置其接收窗口。
 
 ## 客户端文件

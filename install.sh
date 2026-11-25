@@ -63,6 +63,14 @@ check_port u hysteria.service
 check_port u tuic-sing-box.service "$TUIC_PORT"
 check_port t tuic-sing-box.service "$ANYTLS_PORT"
 
+# BBR can be built into the kernel or provided by a loadable module.
+if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " != *" bbr "* ]]; then
+  command -v modprobe >/dev/null && modprobe tcp_bbr \
+    || { err "无法加载 TCP BBR，请检查内核及 tcp_bbr 模块"; exit 1; }
+fi
+[[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *" bbr "* ]] \
+  || { err "当前内核不支持 TCP BBR"; exit 1; }
+
 # ---------- arch ----------
 case "$(uname -m)" in
   x86_64)  XRAY_ARCH=64; HY2_ARCH=amd64 ;;
@@ -397,8 +405,10 @@ CONFIG_DIR=/usr/local/etc/xray
 published=() previously_active=() enable_attempts=()
 activated=0 committed=0
 sysctl_applied=0
+bbr_applied=0
 previous_rmem=$(sysctl -n net.core.rmem_max)
 previous_wmem=$(sysctl -n net.core.wmem_max)
+previous_tcp_congestion=$(sysctl -n net.ipv4.tcp_congestion_control)
 pending_file=''
 mkdir backup
 for unit in xray.service hysteria.service tuic-sing-box.service; do
@@ -427,6 +437,9 @@ cleanup() {
     done
     if (( sysctl_applied )); then
       sysctl -w "net.core.rmem_max=${previous_rmem}" "net.core.wmem_max=${previous_wmem}" >/dev/null || failed=1
+    fi
+    if (( bbr_applied )); then
+      sysctl -w "net.ipv4.tcp_congestion_control=${previous_tcp_congestion}" >/dev/null || failed=1
     fi
     if (( activated )); then
       systemctl daemon-reload || failed=1
@@ -478,6 +491,16 @@ sysctl_applied=1
 sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 >/dev/null
 [[ $(sysctl -n net.core.rmem_max) == 16777216 && $(sysctl -n net.core.wmem_max) == 16777216 ]] \
   || { err "UDP 缓冲区上限未生效"; exit 1; }
+
+printf '%s\n' 'tcp_bbr' > tcp-bbr-module.conf
+printf '%s\n' 'net.ipv4.tcp_congestion_control = bbr' > tcp-bbr.conf
+mkdir -p /etc/modules-load.d
+publish_file tcp-bbr-module.conf /etc/modules-load.d/90-vps-tcp-bbr.conf 644
+publish_file tcp-bbr.conf /etc/sysctl.d/90-vps-tcp-bbr.conf 644
+bbr_applied=1
+sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null
+[[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] \
+  || { err "TCP BBR 未生效"; exit 1; }
 
 listening() {
   local protocol=$1 unit=$2 port=${3:-$PORT} pid listeners
