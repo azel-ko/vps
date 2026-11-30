@@ -291,13 +291,13 @@ EOF
 # ---------- staged client files ----------
 LINK="vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${NAME}"
 HY2_LINK="hysteria2://${HY2_PASSWORD}@${SERVER_IP}:${PORT}/?sni=${HY2_SNI}&insecure=0&pinSHA256=${HY2_FINGERPRINT}#${HY2_NAME}"
+TUIC_LINK="tuic://${TUIC_UUID}:${TUIC_PASSWORD}@${SERVER_IP}:${TUIC_PORT}?sni=${HY2_SNI}&alpn=h3&congestion_control=bbr&pinSHA256=${HY2_FINGERPRINT}#${NAME}-tuic"
+ANYTLS_LINK="anytls://${ANYTLS_PASSWORD}@${SERVER_IP}:${ANYTLS_PORT}?sni=${HY2_SNI}&pinSHA256=${HY2_FINGERPRINT}#${NAME}-anytls"
 
-printf '%s\n' "$LINK" > node-link.txt
-printf '%s\n' "$HY2_LINK" > hy2-link.txt
-cat node-link.txt hy2-link.txt | base64 -w 0 > subscription.txt
-printf '\n' >> subscription.txt
-printf '%s' "$LINK" | qrencode -o node-qr.png -s 8
-printf '%s' "$HY2_LINK" | qrencode -o node-hy2-qr.png -s 8
+printf '%s' "$LINK" | qrencode -o vless-qr.png -s 8
+printf '%s' "$HY2_LINK" | qrencode -o hy2-qr.png -s 8
+printf '%s' "$TUIC_LINK" | qrencode -o tuic-qr.png -s 8
+printf '%s' "$ANYTLS_LINK" | qrencode -o anytls-qr.png -s 8
 cat > clash.yaml <<EOF
 mixed-port: 7890
 allow-lan: false
@@ -402,6 +402,7 @@ EOF
 
 # Keep rollback copies private and discard them once both services are ready.
 CONFIG_DIR=/usr/local/etc/xray
+CLIENT_DIR=/root/vpn
 published=() previously_active=() enable_attempts=()
 activated=0 committed=0
 sysctl_applied=0
@@ -466,6 +467,7 @@ publish_file() {
 
 mkdir -p /usr/local/bin /usr/local/share/xray
 install -d -o root -g "$XRAY_GROUP" -m 750 "$CONFIG_DIR" "$HY2_DIR" "$CONFIG_DIR/tuic"
+install -d -o root -g root -m 700 "$CLIENT_DIR"
 publish_file xray-release/xray /usr/local/bin/xray 755
 publish_file hysteria /usr/local/bin/hysteria 755
 publish_file sing-box-release/sing-box /usr/local/bin/tuic-sing-box 755
@@ -527,8 +529,8 @@ for unit in xray.service hysteria.service tuic-sing-box.service; do
     systemctl enable "$unit"
   fi
 done
-for file in clash.yaml subscription.txt node-link.txt hy2-link.txt node-qr.png node-hy2-qr.png; do
-  publish_file "$file" "$CONFIG_DIR/$file" 600
+for file in clash.yaml vless-qr.png hy2-qr.png tuic-qr.png anytls-qr.png; do
+  publish_file "$file" "$CLIENT_DIR/$file" 600
 done
 committed=1
 
@@ -562,4 +564,4 @@ elif command -v iptables >/dev/null; then
 fi
 log "VLESS 已监听 TCP ${PORT}，HY2 已监听 UDP ${PORT}，TUIC 已监听 UDP ${TUIC_PORT}，AnyTLS 已监听 TCP ${ANYTLS_PORT}。云安全组需同时放行。"
 log "已生成新凭据，旧节点配置失效。"
-log "在 ${CONFIG_DIR}/ 获取 clash.yaml、subscription.txt、节点链接和二维码。"
+log "在 ${CLIENT_DIR}/ 获取 clash.yaml 和四个节点二维码。"

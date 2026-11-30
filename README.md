@@ -22,14 +22,17 @@ HY2 服务端和生成的 Mihomo 节点将 QUIC 单流接收窗口设为 2684354
 
 ## 客户端文件
 
-从 VPS 的 `/usr/local/etc/xray/` 获取以下文件。文件含节点凭据，默认仅 root 可读。
+从 VPS 的 `/root/vpn/` 获取以下五个文件。文件含节点凭据，仅 root 可读。
 
 | 文件 | 用法 |
 | --- | --- |
 | `clash.yaml` | 导入 Clash Verge / Mihomo，包含四个节点、分流规则和 DNS |
-| `subscription.txt` | 两条节点 URI 的 Base64 文本，适用于支持该格式的客户端 |
-| `node-link.txt` / `node-qr.png` | VLESS 链接 / 扫码导入 |
-| `hy2-link.txt` / `node-hy2-qr.png` | HY2 链接 / 扫码导入，客户端需支持证书指纹校验 |
+| `vless-qr.png` | VLESS 节点二维码 |
+| `hy2-qr.png` | Hysteria 2 节点二维码 |
+| `tuic-qr.png` | TUIC 节点二维码 |
+| `anytls-qr.png` | AnyTLS 节点二维码 |
+
+HY2、TUIC 和 AnyTLS 使用自签名证书。二维码中的证书指纹参数和分享链接格式的支持因客户端而异；请确认客户端实际校验证书指纹。若不支持，使用 `clash.yaml` 导入支持证书指纹校验的 Mihomo 客户端。
 
 Clash 配置默认直连 VPS IP、局域网和中国大陆流量，其余走 `PROXY`。DNS 使用 Fake IP，中国大陆域名使用国内 DoH，其他域名经代理走 DoH。局域网域名交给系统 DNS。节点二维码只包含连接信息。
 
