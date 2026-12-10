@@ -1,5 +1,6 @@
 """Offline regression tests; never run the installer or change host networking."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -26,13 +27,97 @@ class InstallerTest(unittest.TestCase):
     def test_generated_secrets_are_ignored(self):
         outputs = (
             "clash.yaml", "vless-qr.png", "hy2-qr.png", "tuic-qr.png", "anytls-qr.png",
-            "server.key", "hy2.yaml", "tuic.json", "vpn/export.yaml",
+            "server.key", "hy2.yaml", "tuic.json", "vpn/export.yaml", "vps-clash.example.yaml",
         )
         result = subprocess.run(
             ["git", "check-ignore", "--no-index", "--stdin"],
             cwd=ROOT, input="\n".join(outputs) + "\n", text=True, capture_output=True, check=True,
         )
         self.assertEqual(set(result.stdout.splitlines()), set(outputs))
+
+    def run_cli(self, *args, **options):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            commands = base / "bin"
+            commands.mkdir()
+            marker = base / "forbidden"
+            guard = '#!/bin/bash\nprintf "%s\n" "$0" >> "$SIDE_EFFECT_MARKER"\nexit 99\n'
+            for name in (
+                "curl", "wget", "ssh", "flock", "mkdir", "mktemp", "chmod",
+                "install", "cp", "mv", "rm", "apt-get", "dnf", "yum", "modprobe",
+                "ufw", "iptables", "firewall-cmd",
+            ):
+                p = commands / name
+                p.write_text(guard)
+                p.chmod(0o700)
+            for name, script in {
+                "systemctl": 'case "$1" in show|is-active|is-enabled) exit 1 ;; *) ' +
+                             'printf "%s\n" "$*" >> "$SIDE_EFFECT_MARKER"; exit 99 ;; esac',
+                "sysctl": '[[ "$1" == -n ]] && exit 1; printf "%s\n" "$*" >> "$SIDE_EFFECT_MARKER"; exit 99',
+                "ss": "exit 1",
+                "id": "echo 1000",
+            }.items():
+                p = commands / name
+                p.write_text("#!/bin/bash\n" + script + "\n")
+                p.chmod(0o700)
+            variables = {"PORT", "TUIC_PORT", "ANYTLS_PORT", "SERVER_IP", "SNI", "DEST",
+                         "NODE_NAME", "HY2_SNI", "XRAY_VERSION", "HY2_VERSION", "SING_BOX_VERSION"}
+            env = {key: val for key, val in os.environ.items() if key not in variables}
+            env.update(PATH=f"{commands}:/usr/bin:/bin", SIDE_EFFECT_MARKER=str(marker), **options)
+            result = subprocess.run(["/bin/bash", str(INSTALL), *args], cwd=base,
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=5)
+            self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+            return result
+
+    def test_help_and_plan_never_deploy(self):
+        for flag in ("--help", "-h", "--plan", "--dry-run"):
+            with self.subTest(flag=flag):
+                result = self.run_cli(flag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_cli("--plan", PORT="9443")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("9443", result.stdout)
+
+    def test_unknown_and_extra_arguments_are_rejected(self):
+        for args in (("--unknown",), ("--install", "--help")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cli(*args).returncode, 64)
+
+    def test_status_does_not_start_or_install_services(self):
+        result = self.run_cli("--status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("xray", result.stdout.lower())
+
+    def test_status_manifest_has_strict_schema(self):
+        func = re.search(r"^load_deployment_manifest\(\) \{\n.*?^\}", SCRIPT, re.M | re.S)
+        self.assertIsNotNone(func)
+        valid = "vps-install-1\t9443\t8443\t8443\tv25.1.1\tapp/v2.9.0\tv1.10.2\n"
+        cases = (
+            (valid, True),
+            (valid.replace("9443", "8443", 1), False),
+            (valid.replace("v25.1.1", "not a version"), False),
+            (valid + "unexpected row\n", False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "deployment.tsv"
+            for data, allowed in cases:
+                with self.subTest(allowed=allowed, data=data):
+                    fixture.write_text(data)
+                    script = r"""
+set -euo pipefail
+stat() { case "$2" in '%u:%a') printf '0:700\n' ;; *) printf '0:600:128\n' ;; esac; }
+""" + func[0] + r"""
+load_deployment_manifest "$1"
+printf '%s\n' "$PORT:$TUIC_PORT:$ANYTLS_PORT:$installed_xray"
+"""
+                    result = subprocess.run(["bash", "-c", script, "fixture", str(fixture)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    if allowed:
+                        self.assertEqual(result.stdout.strip(), "9443:8443:8443:v25.1.1")
+                    else:
+                        self.assertFalse(result.stdout)
 
     def run_firewall(self, mode):
         match = re.search(r"^configure_firewall\(\) \{\n.*?^\}", SCRIPT, re.M | re.S)

@@ -6,6 +6,7 @@ config.json
 
 # Generated proxy credentials and client bundles (including copied exports).
 clash.yaml
+vps-clash.*.yaml
 *-qr.png
 server.key
 server.crt

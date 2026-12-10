@@ -20,24 +20,199 @@ SERVER_IP="${SERVER_IP:-}"
 log() { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m[!]\033[0m %s\n' "$*" >&2; }
 
-[ "$(id -u)" -eq 0 ] || { err "请用 root 运行"; exit 1; }
+usage() {
+  printf '%s\n' \
+    '用法: bash install.sh [--help | --plan | --dry-run | --status | --install]' \
+    '  --help             显示帮助。' \
+    '  --plan, --dry-run  仅预览此次部署，不联网、不写入、不加锁、不要求 root。' \
+    '  --status          仅检查本机组件、监听、BBR、UDP 缓冲及证书到期时间。' \
+    '  --install         安装或更新（默认），需 root。强制覆盖同名服务并重新生成全部凭据。' \
+    '可用环境变量：PORT TUIC_PORT ANYTLS_PORT SERVER_IP NODE_NAME DEST SNI HY2_SNI XRAY_VERSION HY2_VERSION SING_BOX_VERSION'
+}
 
-[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { err "PORT 必须是 1-65535 的端口号"; exit 1; }
-PORT=$((10#$PORT))
-[[ "$TUIC_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$TUIC_PORT >= 1 && 10#$TUIC_PORT <= 65535 )) || { err "TUIC_PORT 必须是 1-65535 的端口号"; exit 1; }
-TUIC_PORT=$((10#$TUIC_PORT))
-[[ "$ANYTLS_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$ANYTLS_PORT >= 1 && 10#$ANYTLS_PORT <= 65535 )) || { err "ANYTLS_PORT 必须是 1-65535 的端口号"; exit 1; }
-ANYTLS_PORT=$((10#$ANYTLS_PORT))
-(( ANYTLS_PORT != PORT )) || { err "ANYTLS_PORT 与 VLESS TCP 端口冲突"; exit 1; }
-(( TUIC_PORT != PORT )) || { err "TUIC_PORT 与 HY2 UDP 端口冲突"; exit 1; }
-[[ -z "$SING_BOX_VERSION" || "${SING_BOX_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "SING_BOX_VERSION 格式无效"; exit 1; }
-[[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; exit 1; }
-[[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; exit 1; }
-[[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { err "NODE_NAME 仅支持字母、数字、点、下划线和连字符"; exit 1; }
-[[ "$NAME" != PROXY && "$NAME" != DIRECT && "$NAME" != REJECT ]] || { err "NODE_NAME 与策略名冲突"; exit 1; }
-[[ "$HY2_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "HY2_SNI 格式无效"; exit 1; }
-[[ -z "$HY2_VERSION" || "${HY2_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "HY2_VERSION 格式无效"; exit 1; }
-[[ -z "$XRAY_VERSION" || "${XRAY_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "XRAY_VERSION 格式无效"; exit 1; }
+# Status reads non-secret deployment metadata only; never read private keys,
+# client configuration, or current credentials to infer these values.
+DEPLOYMENT_DIR=/var/lib/vps-install
+DEPLOYMENT_MANIFEST=$DEPLOYMENT_DIR/deployment.tsv
+HY2_DIR=/usr/local/etc/xray/hy2
+
+validate_ports() {
+  [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { err "PORT 必须是 1-65535 的端口号"; return 1; }
+  PORT=$((10#$PORT))
+  [[ "$TUIC_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$TUIC_PORT >= 1 && 10#$TUIC_PORT <= 65535 )) || { err "TUIC_PORT 必须是 1-65535 的端口号"; return 1; }
+  TUIC_PORT=$((10#$TUIC_PORT))
+  [[ "$ANYTLS_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$ANYTLS_PORT >= 1 && 10#$ANYTLS_PORT <= 65535 )) || { err "ANYTLS_PORT 必须是 1-65535 的端口号"; return 1; }
+  ANYTLS_PORT=$((10#$ANYTLS_PORT))
+  (( ANYTLS_PORT != PORT )) || { err "ANYTLS_PORT 与 VLESS TCP 端口冲突"; return 1; }
+  (( TUIC_PORT != PORT )) || { err "TUIC_PORT 与 HY2 UDP 端口冲突"; return 1; }
+}
+
+validate_inputs() {
+  validate_ports || return 1
+  [[ -z "$SING_BOX_VERSION" || "${SING_BOX_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "SING_BOX_VERSION 格式无效"; return 1; }
+  [[ "$DEST" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { err "DEST 格式应为域名:端口"; return 1; }
+  [[ "$SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "SNI 格式无效"; return 1; }
+  [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { err "NODE_NAME 仅支持字母、数字、点、下划线和连字符"; return 1; }
+  [[ "$NAME" != PROXY && "$NAME" != DIRECT && "$NAME" != REJECT ]] || { err "NODE_NAME 与策略名冲突"; return 1; }
+  [[ "$HY2_SNI" =~ ^[A-Za-z0-9.-]+$ ]] || { err "HY2_SNI 格式无效"; return 1; }
+  [[ -z "$HY2_VERSION" || "${HY2_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "HY2_VERSION 格式无效"; return 1; }
+  [[ -z "$XRAY_VERSION" || "${XRAY_VERSION#v}" =~ ^[0-9][A-Za-z0-9._-]*$ ]] || { err "XRAY_VERSION 格式无效"; return 1; }
+  if [[ -n "$SERVER_IP" ]]; then
+    local ip octet
+    local -a octets
+    ip=${SERVER_IP#"${SERVER_IP%%[![:space:]]*}"}
+    ip=${ip%"${ip##*[![:space:]]}"}
+    if [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+      octets=("${BASH_REMATCH[@]:1}")
+      for octet in "${octets[@]}"; do
+        if [[ "$octet" != 0 && "$octet" == 0* ]] || (( 10#$octet > 255 )); then
+          err "SERVER_IP 必须是有效的 IPv4 地址"; return 1
+        fi
+      done
+      SERVER_IP=$ip
+    else
+      err "SERVER_IP 必须是有效的 IPv4 地址"; return 1
+    fi
+  fi
+}
+
+show_plan() {
+  printf '%s\n' \
+    '仅预览：未联网、未写入、未检查主机现状。' \
+    "协议与本机 IPv4 端口：VLESS ${PORT}/tcp，HY2 ${PORT}/udp，TUIC ${TUIC_PORT}/udp，AnyTLS ${ANYTLS_PORT}/tcp。" \
+    "客户端地址：${SERVER_IP:-安装时自动检测 IPv4}；节点名：$NAME。" \
+    "Reality 目标：$DEST；Reality SNI：$SNI；HY2 证书名：$HY2_SNI。" \
+    "计划下载：Xray ${XRAY_VERSION:-最新}，Hysteria 2 ${HY2_VERSION:-最新}，sing-box ${SING_BOX_VERSION:-最新}，并检查发行包哈希。" \
+    '计划强制覆盖 xray、hysteria、tuic-sing-box 同名服务并重启，重新生成全部凭据和证书；旧客户端配置将失效。' \
+    '计划启用系统 TCP BBR，UDP 缓冲上限至少 32 MiB；HY2 单流/单连接接收窗口为 32/128 MiB。' \
+    '计划尝试放行列出的主机防火墙端口；云安全组需另行确认。新客户端文件将写入 /root/vpn/。'
+}
+
+load_deployment_manifest() {
+  local file=$1 owner_mode size row pattern
+  local -a rows
+  [[ -f "$file" && ! -L "$file" && -r "$file" && ! -L "${file%/*}" ]] || return 1
+  [[ $(stat -c '%u:%a' -- "${file%/*}" 2>/dev/null) == 0:700 ]] || return 1
+  owner_mode=$(stat -c '%u:%a:%s' -- "$file" 2>/dev/null) || return 1
+  [[ "$owner_mode" =~ ^0:600:([0-9]{1,4})$ ]] || return 1
+  size=${BASH_REMATCH[1]}
+  (( size <= 512 )) || return 1
+  mapfile -t rows < "$file" || return 1
+  (( ${#rows[@]} == 1 )) || return 1
+  row=${rows[0]}
+  pattern=$'^vps-install-1\t([1-9][0-9]{0,4})\t([1-9][0-9]{0,4})\t([1-9][0-9]{0,4})\t(v[0-9][A-Za-z0-9._-]*)\t(app/v[0-9][A-Za-z0-9._-]*)\t(v[0-9][A-Za-z0-9._-]*)$'
+  [[ "$row" =~ $pattern ]] || return 1
+  local -a fields=("${BASH_REMATCH[@]}")
+  (( fields[1] <= 65535 && fields[2] <= 65535 && fields[3] <= 65535 &&
+     fields[1] != fields[2] && fields[1] != fields[3] )) || return 1
+  PORT=${fields[1]} TUIC_PORT=${fields[2]} ANYTLS_PORT=${fields[3]}
+  installed_xray=${fields[4]} installed_hy2=${fields[5]} installed_sing_box=${fields[6]}
+}
+
+show_service_status() {
+  local unit=$1 properties key value state=unavailable load='' pid=''
+  shift
+  if properties=$(LC_ALL=C systemctl show -p LoadState -p ActiveState -p MainPID -- "$unit" 2>/dev/null); then
+    while IFS='=' read -r key value; do
+      case "$key:$value" in
+        LoadState:not-found|LoadState:masked) load=$value ;;
+        ActiveState:active|ActiveState:inactive|ActiveState:failed|ActiveState:activating|ActiveState:deactivating|ActiveState:reloading|ActiveState:maintenance|ActiveState:refreshing) state=$value ;;
+        MainPID:*) pid=$value ;;
+      esac
+    done <<< "$properties"
+  fi
+  case "${load:-$state}" in
+    not-found) printf '  %s：未安装服务单元\n' "$unit" ;;
+    unavailable) printf '  %s：服务状态不可用\n' "$unit" ;;
+    *) printf '  %s：%s\n' "$unit" "${load:-$state}" ;;
+  esac
+
+  local name flag port proto listeners result
+  while (( $# >= 4 )); do
+    name=$1 flag=$2 port=$3 proto=$4
+    shift 4
+    if [[ -z "$port" ]]; then
+      result='端口未知'
+    elif ! listeners=$(LC_ALL=C ss -4 -Hlnp "-$flag" "sport = :$port" 2>/dev/null); then
+      result='监听信息不可用'
+    elif [[ -z "$listeners" ]]; then
+      result='没有 IPv4 监听'
+    elif [[ "$state" == active && "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
+      result='IPv4 监听已核对（由服务主进程持有）'
+    else
+      result='有 IPv4 监听，但归属未核对'
+    fi
+    printf '    %s %s/%s：%s\n' "$name" "${port:-?}" "$proto" "$result"
+  done
+}
+
+show_kernel_setting() {
+  local key=$1 value
+  if ! value=$(LC_ALL=C sysctl -n "$key" 2>/dev/null) || [[ ! "$value" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    value='不可用'
+  fi
+  printf '  %s = %s\n' "$key" "$value"
+}
+
+show_certificate_status() {
+  local cert=$1 expiry
+  if [[ -f "$cert" && -r "$cert" ]] &&
+     expiry=$(LC_ALL=C openssl x509 -in "$cert" -noout -enddate 2>/dev/null) &&
+     [[ "$expiry" =~ ^notAfter=[A-Za-z0-9:[:space:]]+$ ]]; then
+    printf '  HY2 / TUIC / AnyTLS 共享证书到期：%s\n' "${expiry#notAfter=}"
+  else
+    printf '  HY2 / TUIC / AnyTLS 共享证书到期：不可用（证书不存在、无法读取或 openssl 不可用）\n'
+  fi
+}
+
+show_installed_component() {
+  local name=$1 binary=$2 version=$3
+  if [[ -f "$binary" && -x "$binary" ]]; then
+    printf '  %s：程序已安装；上次部署版本：%s\n' "$name" "$version"
+  else
+    printf '  %s：可执行文件缺失或不可用\n' "$name"
+  fi
+}
+
+show_status() {
+  local installed_xray='未知' installed_hy2='未知' installed_sing_box='未知'
+  printf '%s\n' '本机状态（只读）：未探测公网、云安全组或客户端认证，不输出凭据。'
+  if load_deployment_manifest "$DEPLOYMENT_MANIFEST"; then
+    printf '%s\n' '端口来源：上次部署清单。'
+  elif validate_ports 2>/dev/null; then
+    printf '%s\n' '上次部署清单不可用，按环境变量或默认端口检查。若曾自定义端口，请显式传入。'
+  else
+    printf '%s\n' '上次部署清单不可用且端口变量无效，跳过监听检查。'
+    PORT='' TUIC_PORT='' ANYTLS_PORT=''
+  fi
+  printf '%s\n' '组件：'
+  show_installed_component Xray /usr/local/bin/xray "$installed_xray"
+  show_installed_component 'Hysteria 2' /usr/local/bin/hysteria "$installed_hy2"
+  show_installed_component sing-box /usr/local/bin/tuic-sing-box "$installed_sing_box"
+  printf '%s\n' '服务和监听：'
+  show_service_status xray.service VLESS t "$PORT" tcp
+  show_service_status hysteria.service HY2 u "$PORT" udp
+  show_service_status tuic-sing-box.service TUIC u "$TUIC_PORT" udp AnyTLS t "$ANYTLS_PORT" tcp
+  printf '%s\n' '内核设置（当前值，缓冲区单位为字节）：'
+  show_kernel_setting net.ipv4.tcp_congestion_control
+  show_kernel_setting net.core.rmem_max
+  show_kernel_setting net.core.wmem_max
+  show_certificate_status "$HY2_DIR/server.crt"
+}
+
+if (( $# > 1 )); then
+  err "参数过多，请查看 --help"; exit 64
+fi
+case "${1---install}" in
+  --help|-h) usage; exit 0 ;;
+  --plan|--dry-run) validate_inputs || exit 1; show_plan; exit 0 ;;
+  --status) show_status; exit 0 ;;
+  --install) ;;
+  *) err "未知参数，请查看 --help"; exit 64 ;;
+esac
+
+(( EUID == 0 )) || { err "安装请用 root 运行；可先使用 --plan 预览"; exit 1; }
+validate_inputs || exit 1
 
 for cmd in systemctl ss flock sysctl; do
   command -v "$cmd" >/dev/null || { err "需要 $cmd"; exit 1; }
@@ -45,6 +220,11 @@ done
 [[ -d /run/systemd/system ]] || { err "需要运行中的 systemd"; exit 1; }
 exec 9>/run/lock/vps-install.lock
 flock -n 9 || { err "已有安装或更新正在运行"; exit 1; }
+if [[ -e "$DEPLOYMENT_DIR" || -L "$DEPLOYMENT_DIR" ]]; then
+  [[ -d "$DEPLOYMENT_DIR" && ! -L "$DEPLOYMENT_DIR" &&
+     $(stat -c '%u:%a' -- "$DEPLOYMENT_DIR") == 0:700 ]] ||
+    { err "部署清单目录必须是 root 所有的 0700 目录：$DEPLOYMENT_DIR"; exit 1; }
+fi
 
 check_port() {
   local protocol=$1 unit=$2 port=${3:-$PORT} pid listeners line
@@ -123,18 +303,24 @@ asset = next((item for item in release["assets"] if item["name"] == sys.argv[1])
 print(release["tag_name"], asset.get("digest") or "-", asset.get("browser_download_url") or "-")
 ' "$asset") || { err "读取 $repo 发布信息失败"; return 1; }
   read -r version digest url <<< "$metadata"
+  local tag_pattern='^v[0-9][A-Za-z0-9._-]{0,120}$'
+  if [[ "$repo" == apernet/hysteria ]]; then tag_pattern='^app/v[0-9][A-Za-z0-9._-]{0,120}$'; fi
+  [[ "$version" =~ $tag_pattern ]] || { err "$repo 发布标签格式无效"; return 1; }
   [[ "$digest" =~ ^sha256:[a-fA-F0-9]{64}$ && "$url" == https://github.com/* ]] \
     || { err "找不到 $repo $version 的 $asset 或 SHA-256 摘要"; return 1; }
   curl -fsSL --retry 3 --max-time 120 -o "$out" "$url" || return 1
   printf '%s  %s\n' "${digest#sha256:}" "$out" | sha256sum -c - >/dev/null \
     || { err "$asset SHA-256 校验失败"; return 1; }
+  download_version=$version
   log "$repo $version 下载并校验完成"
 }
 
 download_release XTLS/Xray-core "${XRAY_VERSION:+v${XRAY_VERSION#v}}" "Xray-linux-${XRAY_ARCH}.zip" xray.zip
+xray_release=$download_version
 unzip -q xray.zip -d xray-release
 chmod 755 xray-release/xray
 download_release apernet/hysteria "${HY2_VERSION:+app/v${HY2_VERSION#v}}" "hysteria-linux-${HY2_ARCH}" hysteria
+hy2_release=$download_version
 SING_TAG=${SING_BOX_VERSION:+v${SING_BOX_VERSION#v}}
 if [[ -z "$SING_TAG" ]]; then
   SING_TAG=$(curl -fsSL --max-time 30 https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
@@ -144,6 +330,7 @@ SING_ARCH=$HY2_ARCH
 [[ "$SING_ARCH" != arm ]] || SING_ARCH=armv7
 SING_ASSET="sing-box-${SING_TAG#v}-linux-${SING_ARCH}"
 download_release SagerNet/sing-box "$SING_TAG" "$SING_ASSET.tar.gz" sing-box.tar.gz
+sing_release=$download_version
 mkdir sing-box-release
 tar -xzf sing-box.tar.gz -C sing-box-release --strip-components=1 "$SING_ASSET/sing-box"
 chmod 755 sing-box-release/sing-box
@@ -214,7 +401,6 @@ WantedBy=multi-user.target
 EOF
 
 # ---------- Hysteria 2 config and service ----------
-HY2_DIR=/usr/local/etc/xray/hy2
 HY2_PASSWORD=$(openssl rand -hex 32)
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
   -subj "/CN=${HY2_SNI}" -addext "subjectAltName=DNS:${HY2_SNI}" \
@@ -569,6 +755,10 @@ done
 for file in clash.yaml vless-qr.png hy2-qr.png tuic-qr.png anytls-qr.png; do
   publish_file "$file" "$CLIENT_DIR/$file" 600
 done
+install -d -o root -g root -m 700 -- "$DEPLOYMENT_DIR"
+printf 'vps-install-1\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  "$PORT" "$TUIC_PORT" "$ANYTLS_PORT" "$xray_release" "$hy2_release" "$sing_release" > deployment.tsv
+publish_file deployment.tsv "$DEPLOYMENT_MANIFEST" 600
 committed=1
 
 # The service/client transaction is committed. A firewall failure must not undo
