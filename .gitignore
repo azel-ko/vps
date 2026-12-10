@@ -3,3 +3,13 @@
 /tmp/
 node.txt
 config.json
+
+# Generated proxy credentials and client bundles (including copied exports).
+clash.yaml
+*-qr.png
+server.key
+server.crt
+hy2.yaml
+tuic.json
+tuic-check.json
+vpn/

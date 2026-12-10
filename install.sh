@@ -230,10 +230,10 @@ auth:
   type: password
   password: "${HY2_PASSWORD}"
 quic:
-  initStreamReceiveWindow: 26843545
-  maxStreamReceiveWindow: 26843545
-  initConnReceiveWindow: 67108864
-  maxConnReceiveWindow: 67108864
+  initStreamReceiveWindow: 33554432
+  maxStreamReceiveWindow: 33554432
+  initConnReceiveWindow: 134217728
+  maxConnReceiveWindow: 134217728
 EOF
 cat > hysteria.service <<EOF
 [Unit]
@@ -352,10 +352,10 @@ proxies:
     sni: "${HY2_SNI}"
     fingerprint: "${HY2_FINGERPRINT}"
     skip-cert-verify: false
-    initial-stream-receive-window: 26843545
-    max-stream-receive-window: 26843545
-    initial-connection-receive-window: 67108864
-    max-connection-receive-window: 67108864
+    initial-stream-receive-window: 33554432
+    max-stream-receive-window: 33554432
+    initial-connection-receive-window: 134217728
+    max-connection-receive-window: 134217728
   - name: "${NAME}-tuic"
     type: tuic
     server: ${SERVER_IP}
@@ -400,10 +400,10 @@ rules:
   - MATCH,PROXY
 EOF
 
-# Keep rollback copies private and discard them once both services are ready.
+# A failed rollback must never destroy the only copies of the old credentials.
 CONFIG_DIR=/usr/local/etc/xray
 CLIENT_DIR=/root/vpn
-published=() previously_active=() enable_attempts=()
+published=() original_exists=() previously_active=() enable_attempts=()
 activated=0 committed=0
 sysctl_applied=0
 bbr_applied=0
@@ -411,17 +411,17 @@ previous_rmem=$(sysctl -n net.core.rmem_max)
 previous_wmem=$(sysctl -n net.core.wmem_max)
 previous_tcp_congestion=$(sysctl -n net.ipv4.tcp_congestion_control)
 pending_file=''
-mkdir backup
+recovery_dir=''
 for unit in xray.service hysteria.service tuic-sing-box.service; do
   if systemctl is-active --quiet "$unit"; then previously_active+=("$unit"); fi
 done
 
 cleanup() {
-  local status=$? failed=0 i target
+  local status=$? failed=0 i target restore_dir unit
   trap - EXIT
   trap '' INT TERM
   set +e
-  if [[ -n "$pending_file" ]]; then rm -f -- "$pending_file"; fi
+  if [[ -n "$pending_file" ]]; then rm -f -- "$pending_file" || failed=1; fi
   if (( ! committed && ${#published[@]} )); then
     err "部署未完成，正在恢复原文件和服务状态"
     if (( activated )); then
@@ -430,8 +430,15 @@ cleanup() {
     fi
     for ((i=${#published[@]}-1; i>=0; i--)); do
       target=${published[i]}
-      if [[ -e "backup/$i" || -L "backup/$i" ]]; then
-        cp -aT -- "backup/$i" "$target" || failed=1
+      if (( original_exists[i] )); then
+        # Stage the restore on the target filesystem. Do not truncate a working
+        # destination (or follow its symlink) if a backup is missing or invalid.
+        restore_dir=$(mktemp -d -- "${target}.restore.XXXXXXXX") || { failed=1; continue; }
+        if ! cp -aT -- "$recovery_dir/$i" "$restore_dir/original" ||
+           ! mv -fT -- "$restore_dir/original" "$target"; then
+          failed=1
+        fi
+        rm -rf -- "$restore_dir" || failed=1
       else
         rm -f -- "$target" || failed=1
       fi
@@ -448,18 +455,42 @@ cleanup() {
     fi
   fi
   rm -rf -- "$TMP"
-  if (( failed )); then err "自动恢复未完全成功，请检查服务日志和配置"; exit 1; fi
+  if (( failed )); then
+    err "自动恢复未完全成功。旧文件和恢复清单保留在：$recovery_dir"
+    err "请以 root 查看 manifest.tsv、state.txt 及服务日志；恢复确认前勿删除备份或重新运行安装。"
+    exit 1
+  fi
+  if [[ -n "$recovery_dir" ]]; then
+    rm -rf -- "$recovery_dir" || { err "清理私有备份失败，请检查：$recovery_dir"; exit 1; }
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Keep recovery snapshots separate from downloaded binaries and newly minted
+# keys in TMP. A failed restore (or abrupt kill) leaves a private disk copy.
+mkdir -p /var/backups
+recovery_dir=$(mktemp -d /var/backups/vps-recovery.XXXXXXXX)
+printf 'index\toriginal\ttarget\n' > "$recovery_dir/manifest.tsv"
+{
+  printf 'net.core.rmem_max=%s\nnet.core.wmem_max=%s\nnet.ipv4.tcp_congestion_control=%s\n' \
+    "$previous_rmem" "$previous_wmem" "$previous_tcp_congestion"
+  printf 'previously_active: %s\n' "${previously_active[*]:-(none)}"
+} > "$recovery_dir/state.txt"
+
 publish_file() {
-  local source=$1 target=$2 mode=$3 group=${4:-root} i=${#published[@]}
-  if [[ -e "$target" || -L "$target" ]]; then cp -aT -- "$target" "backup/$i"; fi
+  local source=$1 target=$2 mode=$3 group=${4:-root} i=${#published[@]} existed=0 action=absent
+  if [[ -e "$target" || -L "$target" ]]; then
+    [[ -f "$target" || -L "$target" ]] || { err "目标不是文件：$target"; return 1; }
+    cp -aT -- "$target" "$recovery_dir/$i"
+    existed=1 action=backup
+  fi
+  printf '%s\t%s\t%s\n' "$i" "$action" "$target" >> "$recovery_dir/manifest.tsv"
   pending_file=$(mktemp "${target}.new.XXXXXXXX")
   install -o root -g "$group" -m "$mode" -- "$source" "$pending_file"
+  original_exists+=("$existed")
   published+=("$target")
   mv -fT -- "$pending_file" "$target"
   pending_file=''
@@ -483,15 +514,20 @@ publish_file hysteria.service /etc/systemd/system/hysteria.service 644
 publish_file tuic.json "$CONFIG_DIR/tuic/config.json" 640 "$XRAY_GROUP"
 publish_file tuic-sing-box.service /etc/systemd/system/tuic-sing-box.service 644
 
-cat > udp-buffers.conf <<'EOF'
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
+# Never downsize a host that already has a larger per-socket UDP buffer cap.
+[[ "$previous_rmem" =~ ^[0-9]+$ && "$previous_wmem" =~ ^[0-9]+$ ]] \
+  || { err "无法读取 UDP 缓冲区上限"; exit 1; }
+rmem_target=$(( previous_rmem > 33554432 ? previous_rmem : 33554432 ))
+wmem_target=$(( previous_wmem > 33554432 ? previous_wmem : 33554432 ))
+cat > udp-buffers.conf <<EOF
+net.core.rmem_max = ${rmem_target}
+net.core.wmem_max = ${wmem_target}
 EOF
 mkdir -p /etc/sysctl.d
 publish_file udp-buffers.conf /etc/sysctl.d/90-vps-udp-buffers.conf 644
 sysctl_applied=1
-sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 >/dev/null
-[[ $(sysctl -n net.core.rmem_max) == 16777216 && $(sysctl -n net.core.wmem_max) == 16777216 ]] \
+sysctl -w "net.core.rmem_max=$rmem_target" "net.core.wmem_max=$wmem_target" >/dev/null
+[[ $(sysctl -n net.core.rmem_max) == "$rmem_target" && $(sysctl -n net.core.wmem_max) == "$wmem_target" ]] \
   || { err "UDP 缓冲区上限未生效"; exit 1; }
 
 printf '%s\n' 'tcp_bbr' > tcp-bbr-module.conf
@@ -525,6 +561,7 @@ if ! listening t xray.service || ! listening u hysteria.service || ! listening u
 fi
 for unit in xray.service hysteria.service tuic-sing-box.service; do
   if ! systemctl is-enabled --quiet "$unit"; then
+    printf 'enable_attempt: %s\n' "$unit" >> "$recovery_dir/state.txt"
     enable_attempts+=("$unit")
     systemctl enable "$unit"
   fi
@@ -534,34 +571,93 @@ for file in clash.yaml vless-qr.png hy2-qr.png tuic-qr.png anytls-qr.png; do
 done
 committed=1
 
-# ---------- firewall (best effort) ----------
-for protocol in tcp udp; do
-  if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
-    ufw allow "${PORT}/$protocol" >/dev/null || err "ufw 未能放行 ${PORT}/$protocol"
-  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="${PORT}/$protocol" >/dev/null && firewall-cmd --reload >/dev/null \
-      || err "firewalld 未能放行 ${PORT}/$protocol"
-  elif command -v iptables >/dev/null; then
-    iptables -C INPUT -p "$protocol" --dport "$PORT" -j ACCEPT 2>/dev/null \
-      || iptables -I INPUT -p "$protocol" --dport "$PORT" -j ACCEPT \
-      || err "iptables 未能放行 ${PORT}/$protocol"
+# The service/client transaction is committed. A firewall failure must not undo
+# a working local deployment, rotate keys again, or silently claim success.
+configure_firewall() {
+  local LC_ALL=C backend='' status saved failed=0 rule routes iface zone state rc
+  local -a rules=("$PORT/tcp" "$PORT/udp" "$TUIC_PORT/udp" "$ANYTLS_PORT/tcp") scope
+  if command -v ufw >/dev/null; then
+    status=$(LC_ALL=C ufw status) || { err "无法读取 UFW 状态"; return 1; }
+    case "${status%%$'\n'*}" in
+      'Status: active') backend=ufw ;;
+      'Status: inactive') ;;
+      *) err "UFW 状态未知，不切换至其他后端"; return 1 ;;
+    esac
   fi
-done
+  if command -v firewall-cmd >/dev/null; then
+    if state=$(LC_ALL=C firewall-cmd --state 2>&1); then
+      [[ "$state" == running ]] || { err "firewalld 状态未知：$state"; return 1; }
+      [[ -z "$backend" ]] || { err "UFW 与 firewalld 同时运行，需手工核对规则"; return 1; }
+      backend=firewalld
+    elif [[ "$state" != 'not running' ]]; then
+      err "无法读取 firewalld 状态，不切换至其他后端"; return 1
+    fi
+  fi
+  if [[ "$backend" == ufw ]]; then
+    for rule in "${rules[@]}"; do
+      LC_ALL=C ufw allow "$rule" >/dev/null || { err "UFW 未能添加 $rule"; failed=1; }
+    done
+    status=$(LC_ALL=C ufw status) && saved=$(LC_ALL=C ufw show added) ||
+      { err "无法核验 UFW 的运行或已保存规则"; return 1; }
+    for rule in "${rules[@]}"; do
+      # IPv4, unrestricted inbound ALLOW. Do not mistake a v6/outbound/source-
+      # restricted line for the intended rule. Unexpected formats fail closed.
+      awk -v r="$rule" '$1==r && $2=="ALLOW" && ($3=="Anywhere" || ($3=="IN" && $4=="Anywhere")) {ok=1} END {exit !ok}' <<< "$status" &&
+        awk -v r="$rule" '$1=="ufw" && $2=="allow" && $3==r && (NF==3 || $4=="comment") {ok=1} END {exit !ok}' <<< "$saved" ||
+        { err "UFW 未核实 $rule 的运行及持久规则"; failed=1; }
+    done
+    [[ "$(systemctl is-enabled ufw.service)" == enabled ]] ||
+      { err "未确认 ufw.service 已持久启用"; failed=1; }
+  elif [[ "$backend" == firewalld ]]; then
+    # Inspect only local routes. Never guess a management/internal zone on a
+    # multihomed server, or reload (and discard) unrelated runtime changes.
+    routes=$(ip -o -4 route show default) || { err "无法读取本机 IPv4 默认路由"; return 1; }
+    iface=$(awk '{for(i=1;i<NF;i++) if($i=="dev") seen[$(i+1)]=1} END{for(k in seen) print k}' <<< "$routes")
+    [[ -n "$iface" && "$iface" != *$'\n'* ]] || { err "无法唯一确定 IPv4 出口接口，请手工选择防火墙区域"; return 1; }
+    if ! zone=$(LC_ALL=C firewall-cmd --get-zone-of-interface="$iface"); then
+      [[ "$zone" == 'no zone' ]] || { err "无法确定接口 $iface 的防火墙区域"; return 1; }
+    fi
+    if [[ "$zone" == 'no zone' ]]; then
+      zone=$(firewall-cmd --get-default-zone) || { err "无法读取默认防火墙区域"; return 1; }
+    fi
+    [[ "$zone" =~ ^[[:alnum:]_-]+$ ]] || { err "无效的 firewalld 区域"; return 1; }
+    log "在 IPv4 接口 $iface 对应的 firewalld 区域 $zone 核对规则。"
+    for state in runtime permanent; do
+      scope=("--zone=$zone")
+      [[ "$state" == runtime ]] || scope+=(--permanent)
+      for rule in "${rules[@]}"; do
+        if ! firewall-cmd "${scope[@]}" --add-port="$rule" >/dev/null ||
+           ! firewall-cmd "${scope[@]}" --query-port="$rule" >/dev/null; then
+          err "firewalld $zone/$state 未核实 $rule"; failed=1
+        fi
+      done
+    done
+    [[ "$(systemctl is-enabled firewalld.service)" == enabled ]] ||
+      { err "未确认 firewalld.service 已持久启用"; failed=1; }
+  elif systemctl is-active --quiet nftables.service; then
+    err "使用原生 nftables，请在现有策略中手动核对并持久化规则"; return 1
+  elif command -v iptables >/dev/null; then
+    for rule in "${rules[@]}"; do
+      scope=(INPUT -p "${rule#*/}" --dport "${rule%/*}" -j ACCEPT)
+      if iptables -w 5 -C "${scope[@]}" 2>/dev/null; then continue; else rc=$?; fi
+      if (( rc != 1 )) || ! iptables -w 5 -I "${scope[@]}" || ! iptables -w 5 -C "${scope[@]}"; then
+        err "iptables 未核实 $rule"
+      fi
+    done
+    err "仅检查/添加了运行时 IPv4 iptables 规则，未保存其他程序的规则；请手工核对持久化配置"
+    return 1
+  else
+    err "未检测到可核验的主机防火墙；不等同于端口被阻断或已对外开放"; return 1
+  fi
+  (( failed == 0 ))
+}
 
-if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
-  ufw allow "${TUIC_PORT}/udp" >/dev/null || err "ufw 未能放行 ${TUIC_PORT}/udp"
-elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port="${TUIC_PORT}/udp" >/dev/null && firewall-cmd --reload >/dev/null || err "firewalld 未能放行 ${TUIC_PORT}/udp"
-elif command -v iptables >/dev/null; then
-  iptables -C INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT || err "iptables 未能放行 ${TUIC_PORT}/udp"
+log "本机监听已核对：VLESS ${PORT}/tcp，HY2 ${PORT}/udp，TUIC ${TUIC_PORT}/udp，AnyTLS ${ANYTLS_PORT}/tcp。"
+log "新凭据已生效，旧配置已失效；新配置和二维码见 ${CLIENT_DIR}/。"
+log "TCP BBR 已启用；UDP 接收/发送缓冲上限分别为 ${rmem_target}/${wmem_target} 字节。"
+if ! configure_firewall; then
+  err "服务与新凭据已保留（退出码 2）。请手工核对并持久放行：${PORT}/tcp、${PORT}/udp、${TUIC_PORT}/udp、${ANYTLS_PORT}/tcp。"
+  err "不要为了修防火墙重跑安装，否则凭据将再次更换。另需核对云安全组并用新配置实测连接。"
+  exit 2
 fi
-if command -v ufw >/dev/null && ufw status | grep -F 'Status: active' >/dev/null; then
-  ufw allow "${ANYTLS_PORT}/tcp" >/dev/null || err "ufw 未能放行 ${ANYTLS_PORT}/tcp"
-elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port="${ANYTLS_PORT}/tcp" >/dev/null && firewall-cmd --reload >/dev/null || err "firewalld 未能放行 ${ANYTLS_PORT}/tcp"
-elif command -v iptables >/dev/null; then
-  iptables -C INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT || err "iptables 未能放行 ${ANYTLS_PORT}/tcp"
-fi
-log "VLESS 已监听 TCP ${PORT}，HY2 已监听 UDP ${PORT}，TUIC 已监听 UDP ${TUIC_PORT}，AnyTLS 已监听 TCP ${ANYTLS_PORT}。云安全组需同时放行。"
-log "已生成新凭据，旧节点配置失效。"
-log "在 ${CLIENT_DIR}/ 获取 clash.yaml 和四个节点二维码。"
+log "已核对主机防火墙的运行及持久规则。云安全组、公网路径、四种协议的客户端认证均未实测。"
