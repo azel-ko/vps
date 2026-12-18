@@ -128,7 +128,7 @@ show_service_status() {
     *) printf '  %s：%s\n' "$unit" "${load:-$state}" ;;
   esac
 
-  local name flag port proto listeners result
+  local name flag port proto listeners ipv6_listeners result
   while (( $# >= 4 )); do
     name=$1 flag=$2 port=$3 proto=$4
     shift 4
@@ -136,12 +136,22 @@ show_service_status() {
       result='端口未知'
     elif ! listeners=$(LC_ALL=C ss -4 -Hlnp "-$flag" "sport = :$port" 2>/dev/null); then
       result='监听信息不可用'
-    elif [[ -z "$listeners" ]]; then
-      result='没有 IPv4 监听'
-    elif [[ "$state" == active && "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
-      result='IPv4 监听已核对（由服务主进程持有）'
     else
-      result='有 IPv4 监听，但归属未核对'
+      # Dual-stack sockets appear only in the IPv6 socket list.
+      if ipv6_listeners=$(LC_ALL=C ss -6 -Hlnpe "-$flag" "sport = :$port" 2>/dev/null); then
+        listeners+=$(awk '$4 ~ /^(\*|\[::\]|\[::ffff:[0-9.]+\]):[0-9]+$/ &&
+          /[[:space:]]v6only:0([[:space:]]|$)/' <<< "$ipv6_listeners")
+      elif [[ -z "$listeners" ]]; then
+        printf '    %s %s/%s：监听信息不可用\n' "$name" "$port" "$proto"
+        continue
+      fi
+      if [[ -z "$listeners" ]]; then
+        result='没有 IPv4 监听'
+      elif [[ "$state" == active && "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
+        result='IPv4 监听已核对（由服务主进程持有）'
+      else
+        result='有 IPv4 监听，但归属未核对'
+      fi
     fi
     printf '    %s %s/%s：%s\n' "$name" "${port:-?}" "$proto" "$result"
   done

@@ -90,6 +90,42 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("xray", result.stdout.lower())
 
+    def test_status_checks_ipv4_and_dual_stack_listeners(self):
+        func = re.search(r"^show_service_status\(\) \{\n.*?^\}", SCRIPT, re.M | re.S)
+        self.assertIsNotNone(func)
+        script = r"""
+set -euo pipefail
+systemctl() { printf 'LoadState=loaded\nActiveState=active\nMainPID=23\n'; }
+ss() {
+    case "$1" in
+        -4) printf '%s' "$IPV4_ROW" ;;
+        -6) printf '%s' "$IPV6_ROW" ;;
+    esac
+}
+""" + func[0] + r"""
+show_service_status xray.service VLESS t 443 tcp
+"""
+        ipv4 = 'LISTEN 0 512 0.0.0.0:443 0.0.0.0:* users:(("xray",pid=23,fd=5))'
+        ipv6 = 'LISTEN 0 512 *:443 *:* users:(("xray",pid=23,fd=5)) v6only:0 <->'
+        verified = "IPv4 监听已核对（由服务主进程持有）"
+        absent = "没有 IPv4 监听"
+        cases = (
+            (ipv4, "", verified),
+            ("", ipv6, verified),
+            ("", ipv6.replace("*:443", "[::ffff:127.0.0.1]:443"), verified),
+            ("", ipv6.replace("v6only:0", "v6only:1"), absent),
+            ("", ipv6.replace("*:443", "[::1]:443"), absent),
+            ("", ipv6.replace("pid=23,", "pid=123,"), "有 IPv4 监听，但归属未核对"),
+            ("", "", absent),
+        )
+        for ipv4_row, ipv6_row, expected in cases:
+            with self.subTest(ipv4=ipv4_row, ipv6=ipv6_row):
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, check=True,
+                    env={**os.environ, "IPV4_ROW": ipv4_row, "IPV6_ROW": ipv6_row},
+                )
+                self.assertIn(f"VLESS 443/tcp：{expected}\n", result.stdout)
+
     def test_status_manifest_has_strict_schema(self):
         func = re.search(r"^load_deployment_manifest\(\) \{\n.*?^\}", SCRIPT, re.M | re.S)
         self.assertIsNotNone(func)
