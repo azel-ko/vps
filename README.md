@@ -8,16 +8,11 @@
 
 ### 获取安装脚本
 
-克隆公开仓库，查看当前提交并把安装脚本复制到 VPS。
+在 VPS 上下载固定版本 `v1.0.0` 的安装脚本。版本说明和其他版本见 [GitHub Releases](https://github.com/azel-ko/vps/releases)。
 
 ```bash
-git clone https://github.com/azel-ko/vps.git
-cd vps
-git log -1 --oneline
-scp install.sh your-user@your-vps:~/vps-install.sh
+curl -fsSL https://raw.githubusercontent.com/azel-ko/vps/v1.0.0/install.sh -o ~/vps-install.sh
 ```
-
-已有克隆时用 `git pull --ff-only` 后重新复制脚本。
 
 ### 先预览，再安装
 
