@@ -6,18 +6,18 @@
 
 需要 systemd，支持 x86_64、aarch64 和 armv7。先按计划在云安全组放行对应的 TCP/UDP 端口（默认 TCP/UDP 443、TCP/UDP 8443）。
 
-### 取得私有仓库里的安装脚本
+### 获取安装脚本
 
-在已获仓库访问权限的电脑上检出并复制。不要用匿名 `raw.githubusercontent.com` 链接，也不用把 GitHub 凭据复制到 VPS。
+克隆公开仓库，查看当前提交并把安装脚本复制到 VPS。
 
 ```bash
-gh repo clone azel-ko/vps
+git clone https://github.com/azel-ko/vps.git
 cd vps
 git log -1 --oneline
 scp install.sh your-user@your-vps:~/vps-install.sh
 ```
 
-如果本机已经配置 GitHub SSH 权限，也可以用 `git clone git@github.com:azel-ko/vps.git`。已有克隆时用 `git pull --ff-only` 后重新复制脚本。
+已有克隆时用 `git pull --ff-only` 后重新复制脚本。
 
 ### 先预览，再安装
 
@@ -90,6 +90,6 @@ Clash 配置默认直连 VPS IP、局域网和中国大陆流量，其余走 `PR
 
 查看服务日志：`sudo journalctl -u xray -u hysteria -u tuic-sing-box -n 50`。
 
-许可证：MIT。
+本项目采用 [GNU GPL 第 3 版或任何更新版本](LICENSE)（`GPL-3.0-or-later`）。
 
 本地回归：`python3 tests/test-install.py -v`。测试不运行完整安装器、改防火墙或连接 VPS。

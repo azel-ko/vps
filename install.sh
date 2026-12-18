@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # VLESS + Reality、Hysteria 2、TUIC 和 AnyTLS 一键部署脚本
 # 用法: sudo bash install.sh
 set -euo pipefail

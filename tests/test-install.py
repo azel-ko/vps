@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline regression tests; never run the installer or change host networking."""
 
 import os
