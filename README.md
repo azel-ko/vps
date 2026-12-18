@@ -1,5 +1,7 @@
 # vps-proxy
 
+简体中文 · [English](README.en.md)
+
 在 Linux VPS 上一键部署四种代理协议。需要 systemd，支持 x86_64、aarch64 和 armv7。
 
 | 协议 | 默认端口 |
