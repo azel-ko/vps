@@ -1,4 +1,4 @@
-# vps
+# vps-proxy
 
 在一台 Linux VPS 上部署 VLESS + Reality、Hysteria 2、TUIC 和 AnyTLS。默认使用 TCP 443、UDP 443、UDP 8443 和 TCP 8443。
 
@@ -8,10 +8,10 @@
 
 ### 获取安装脚本
 
-在 VPS 上下载固定版本 `v1.0.0` 的安装脚本。版本说明和其他版本见 [GitHub Releases](https://github.com/azel-ko/vps/releases)。
+在 VPS 上下载固定版本 `v1.0.0` 的安装脚本。版本说明和其他版本见 [GitHub Releases](https://github.com/azel-ko/vps-proxy/releases)。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/azel-ko/vps/v1.0.0/install.sh -o ~/vps-install.sh
+curl -fsSL https://raw.githubusercontent.com/azel-ko/vps-proxy/v1.0.0/install.sh -o ~/vps-install.sh
 ```
 
 ### 先预览，再安装
